@@ -4,6 +4,8 @@ Fast, private transcription for Apple Silicon Macs (M1 or newer).
 Drop in audio or video, get a timecoded transcript to review, then export it to Word, PDF, subtitles (.srt) or plain text.
 Speech recognition is NVIDIA's Parakeet model, running on the Mac's own GPU. Nothing is uploaded.
 
+**[⬇ Download Curious Transcriber for Mac](https://github.com/lksfocus/curious-transcriber/raw/main/download/Curious-Transcriber-mac.zip)** (version 1.1, needs an M1 Mac or newer)
+
 ## Install (once per Mac)
 
 1. Unzip the download and drag **Curious Transcriber** into your **Applications** folder.
