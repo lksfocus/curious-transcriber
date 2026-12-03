@@ -1014,6 +1014,7 @@ def make_handler(store: Store):
                         return
                     data = self.read_json()
                     with store.lock:
+                        old_exports = store.export_paths(t)
                         new_name = re.sub(r"[\x00-\x1f\x7f]", "", str(data.get("name") or "")).strip()
                         if new_name:
                             t["name"] = new_name[:120]
@@ -1033,6 +1034,15 @@ def make_handler(store: Store):
                                 if p.get("speaker") == old:
                                     p["speaker"] = new
                         store.save(t)
+                        # Renamed: the exports were just written under the new name, so remove
+                        # the ones with the old name (only ever our own export files).
+                        for fmt, new_path in store.export_paths(t).items():
+                            old = old_exports[fmt]
+                            if old != new_path and old.exists() and new_path.exists():
+                                try:
+                                    old.unlink()
+                                except OSError:
+                                    traceback.print_exc()
                     return self.send_json({"ok": True})
                 if len(parts) == 4 and parts[:2] == ["api", "item"] and parts[3] == "retry":
                     t = self.item(parts[2])
