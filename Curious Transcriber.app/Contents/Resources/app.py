@@ -570,12 +570,17 @@ class Store:
                 t = json.loads(f.read_text())
                 t["_dir"] = str(f.parent)
                 if t["status"] not in ("done", "error"):
-                    src = Path(t.get("source_path", ""))
-                    if src.exists():
+                    # Interrupted (quit, crash, power cut). Re-queue it once; if it was already
+                    # interrupted before, it may be what crashes us, so stop and let the user decide.
+                    src = Path(t.get("source_path") or "")
+                    if not t.get("source_path") or not src.exists():
+                        t["status"], t["error"] = "error", "Interrupted, and the original file is gone."
+                    elif t.get("attempts", 0) >= 2:
+                        t["status"], t["error"] = "error", "Interrupted. Click Try again."
+                    else:
                         t["status"], t["progress"] = "queued", 0
                         self.queue.put(t["id"])
-                    else:
-                        t["status"], t["error"] = "error", "Interrupted, and the original file is gone."
+                    self.save(t, exports=False)
                 self.items[t["id"]] = t
             except Exception:
                 traceback.print_exc()
@@ -698,6 +703,9 @@ def worker(store: Store, engine: Engine) -> None:
         try:
             src = Path(t["source_path"])
             t["progress"], t["error"] = 0, ""
+            # Record the attempt on disk before starting, so a crash part-way is noticed next time.
+            t["status"], t["attempts"] = "preparing", t.get("attempts", 0) + 1
+            store.save(t, exports=False)
             if not engine.ready():
                 t["status"] = "loading"
                 engine.load(engine_msg)
@@ -989,7 +997,7 @@ def make_handler(store: Store):
                     t = self.item(parts[2])
                     if t:
                         if t.get("source_path") and Path(t["source_path"]).exists():
-                            t["status"], t["progress"], t["error"] = "queued", 0, ""
+                            t["status"], t["progress"], t["error"], t["attempts"] = "queued", 0, "", 0
                             store.queue.put(t["id"])
                             return self.send_json({"ok": True})
                         return self.send_json({"error": "Original file is no longer available."}, 400)
