@@ -605,6 +605,8 @@ class Store:
                 if not isinstance(t, dict) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", str(t.get("id", ""))):
                     print(f"Skipping {f}: it doesn't look like a Curious Transcriber transcript.")
                     continue
+                if t.get("hidden"):   # removed from the list; its folder is left alone
+                    continue
                 if not isinstance(t.get("paragraphs"), list):
                     t["paragraphs"] = []
                 for k, v in (("created", ""), ("name", f.parent.name), ("status", "error"),
@@ -675,6 +677,25 @@ class Store:
             self.save(t, exports=False)
         self.queue.put(t["id"])
         return t
+
+    def remove(self, tid: str) -> None:
+        """Take a transcript off the list. Its folder and files stay where they are: it is only
+        marked hidden in its transcript.json so it isn't loaded again."""
+        with self.lock:
+            t = self.items.get(tid)
+            if not t:
+                return
+            if t["status"] in ("preparing", "loading", "transcribing"):
+                raise UserError("This file is being transcribed right now. Wait for it to finish, then remove it.")
+            t["hidden"] = True
+            self.save(t, exports=False)
+            del self.items[tid]   # the worker skips queued ids that are no longer here
+        src = Path(t.get("source_path") or "")
+        if t.get("uploaded") and t.get("source_path") and is_incoming_copy(src):
+            try:   # our own copy of a dropped file; nothing can use it now
+                src.unlink()
+            except OSError:
+                pass
 
     def save(self, t: dict, exports: bool = True) -> None:
         d = Path(t["_dir"])
@@ -770,7 +791,7 @@ def worker(store: Store, engine: Engine) -> None:
             awake.release()
         tid = store.queue.get()
         t = store.items.get(tid)
-        if not t or t["status"] == "done":
+        if not t or t["status"] == "done" or t.get("hidden"):
             continue
         awake.hold()
         mixed = None
@@ -1117,6 +1138,14 @@ def make_handler(store: Store):
                                 except OSError:
                                     traceback.print_exc()
                     return self.send_json({"ok": True})
+                if len(parts) == 4 and parts[:2] == ["api", "item"] and parts[3] == "remove":
+                    if self.item(parts[2]):
+                        try:
+                            store.remove(parts[2])
+                        except UserError as e:
+                            return self.send_json({"error": str(e)}, 409)
+                        return self.send_json({"ok": True})
+                    return
                 if len(parts) == 4 and parts[:2] == ["api", "item"] and parts[3] == "retry":
                     t = self.item(parts[2])
                     if t:

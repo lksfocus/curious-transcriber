@@ -220,6 +220,22 @@ function upload(file) {
 }
 
 // ---------- review pane
+// Takes a transcript off the list. Never deletes anything from disk: the folder stays in
+// Documents/Transcripts, and the confirmation says so.
+async function removeItem(it) {
+  if (!confirm(`Remove "${it.name}" from the list?\n\nNothing is deleted: the transcript, Word, PDF and subtitle files stay in its folder in Documents/Transcripts.`)) return;
+  if (hasPending(it.id)) await flush();   // keep any last edits in the files that stay on disk
+  let x;
+  try { x = await post(`/api/item/${encodeURIComponent(it.id)}/remove`); } catch { setOffline(true); return; }
+  if (x.error) { toast(x.error, 6000); return; }
+  delete pending[it.id]; persist();
+  if (selected === it.id) {
+    selected = null; current = null;
+    $('#main').innerHTML = '<div class="empty"><h2>Removed from the list</h2><p>Its files are still in Documents/Transcripts.</p></div>';
+  }
+  refresh();
+}
+
 async function openItem(id, quiet) {
   if (current && current.id !== id && hasPending()) flush();   // edits are kept per transcript, so order doesn't matter
   if (!quiet || selected !== id) { selected = id; renderList(); }
@@ -235,8 +251,9 @@ async function openItem(id, quiet) {
   const main = $('#main');
   if (it.status !== 'done') {
     main.innerHTML = it.status === 'error'
-      ? `<div class="working"><h2 style="color:var(--text)">${esc(it.name)}</h2><p style="color:var(--bad)">${esc(it.error)}</p><button class="btn" id="retry">Try again</button></div>`
-      : `<div class="working"><h2 style="color:var(--text)">${esc(it.name)}</h2><p>${esc(statusText(it))}</p><div class="bar"><i style="width:${pct(it.progress)}%"></i></div></div>`;
+      ? `<div class="working"><h2 style="color:var(--text)">${esc(it.name)}</h2><p style="color:var(--bad)">${esc(it.error)}</p><button class="btn" id="retry">Try again</button> <button class="btn" id="remove">Remove from list</button></div>`
+      : `<div class="working"><h2 style="color:var(--text)">${esc(it.name)}</h2><p>${esc(statusText(it))}</p><div class="bar"><i style="width:${pct(it.progress)}%"></i></div>${it.status === 'queued' ? '<p><button class="btn" id="remove">Remove from list</button></p>' : ''}</div>`;
+    const rm = $('#remove'); if (rm) rm.onclick = () => removeItem(it);
     const r = $('#retry'); if (r) r.onclick = async () => { const x = await post(`/api/item/${encodeURIComponent(id)}/retry`); if (x.error) toast(x.error); refresh(); };
     return;
   }
@@ -255,6 +272,7 @@ async function openItem(id, quiet) {
         <button class="btn" data-dl="srt">Subtitles .srt</button>
         <button class="btn" data-dl="txt">.txt</button>
         <button class="btn" data-open="">Show folder</button>
+        <button class="btn" id="remove" title="Takes it off this list. Its folder in Documents/Transcripts is kept.">Remove from list</button>
       </div>
     </div>
     <div class="body" id="body">
@@ -410,6 +428,7 @@ function wireReview() {
     try { const r = await post(`/api/item/${current.id}/reveal`, { fmt: b.dataset.open }); if (r.error) toast(r.error, 6000); }
     catch { setOffline(true); }
   });
+  $('#remove').onclick = () => removeItem(current);
   $('#copy').onclick = async () => {
     if (hasPending()) await flush();
     const url = `/export/${current.id}/copy`;
