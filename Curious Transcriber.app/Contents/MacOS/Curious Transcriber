@@ -37,8 +37,18 @@ fi
 
 if ! command -v uv >/dev/null 2>&1; then
   say_note "Setting up for the first time. This takes a few minutes, and your browser will open when it's ready."
-  curl -LsSf https://astral.sh/uv/install.sh | env UV_NO_MODIFY_PATH=1 sh >>"$LOG" 2>&1 \
-    || fail "First-time setup couldn't finish. Check you're online, then open the app again."
+  # Download first, then run: in "curl | sh" a failed download still exits 0 (sh's status).
+  INSTALLER="$(mktemp -t curious-uv-install.XXXXXX)" || fail "First-time setup couldn't create a temporary file."
+  if ! curl -LsSf --retry 2 -o "$INSTALLER" https://astral.sh/uv/install.sh >>"$LOG" 2>&1 || [ ! -s "$INSTALLER" ]; then
+    rm -f "$INSTALLER"
+    fail "First-time setup couldn't download what it needs. Check you're online, then open the app again."
+  fi
+  if ! env UV_NO_MODIFY_PATH=1 sh "$INSTALLER" >>"$LOG" 2>&1; then
+    rm -f "$INSTALLER"
+    fail "First-time setup couldn't finish. Check you're online, then open the app again."
+  fi
+  rm -f "$INSTALLER"
+  command -v uv >/dev/null 2>&1 || fail "First-time setup finished but couldn't find uv. Choose Show log to see why."
 fi
 
 if [ ! -f "$SUPPORT/ready" ]; then
