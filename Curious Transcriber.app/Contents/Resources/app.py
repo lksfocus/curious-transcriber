@@ -517,6 +517,27 @@ class Store:
 
 # --------------------------------------------------------------------------- worker
 
+class KeepAwake:
+    """Stops the Mac idle-sleeping while there is work to do (caffeinate -i), and only then.
+    -w ties caffeinate to this process, so it can't outlive us if we crash."""
+
+    def __init__(self):
+        self.proc = None
+        self.exe = shutil.which("caffeinate")
+
+    def hold(self):
+        if self.exe and (self.proc is None or self.proc.poll() is not None):
+            try:
+                self.proc = subprocess.Popen([self.exe, "-i", "-w", str(os.getpid())])
+            except OSError:
+                self.proc = None
+
+    def release(self):
+        if self.proc is not None and self.proc.poll() is None:
+            self.proc.terminate()
+        self.proc = None
+
+
 def worker(store: Store, engine: Engine) -> None:
     def engine_msg(msg):
         store.engine_status = msg
@@ -530,11 +551,15 @@ def worker(store: Store, engine: Engine) -> None:
         store.engine_status = "Ready"
     finally:
         store.engine_loading = False
+    awake = KeepAwake()
     while True:
+        if store.queue.empty():
+            awake.release()
         tid = store.queue.get()
         t = store.items.get(tid)
         if not t or t["status"] == "done":
             continue
+        awake.hold()
         try:
             src = Path(t["source_path"])
             t["status"], t["progress"], t["error"] = "preparing", 0, ""
