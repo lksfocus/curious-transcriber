@@ -400,7 +400,8 @@ function wireReview() {
   document.querySelectorAll('[data-open]').forEach(b => b.onclick = async () => {
     if (hasPending()) await flush();
     if (!canPick && b.dataset.open) { location.href = `/export/${current.id}/${b.dataset.open}`; return; }
-    post(`/api/item/${current.id}/reveal`, { fmt: b.dataset.open });
+    try { const r = await post(`/api/item/${current.id}/reveal`, { fmt: b.dataset.open }); if (r.error) toast(r.error, 6000); }
+    catch { setOffline(true); }
   });
   $('#copy').onclick = async () => {
     if (hasPending()) await flush();

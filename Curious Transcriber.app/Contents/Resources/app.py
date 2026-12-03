@@ -557,7 +557,9 @@ def build_pdf(t: dict, dest: Path) -> None:
             left.append(Paragraph(x(p["speaker"].strip().upper()), spk_st))
         rows.append([left, Paragraph(x(p["text"].strip()), body_st)])
     if rows:
-        table = Table(rows, colWidths=[27 * mm, A4[0] - 40 * mm - 27 * mm])
+        # splitInRow: a paragraph longer than a page continues on the next page instead of
+        # failing the whole PDF with a LayoutError.
+        table = Table(rows, colWidths=[27 * mm, A4[0] - 40 * mm - 27 * mm], splitInRow=1, repeatRows=0)
         table.setStyle(TableStyle([
             ("VALIGN", (0, 0), (-1, -1), "TOP"),
             ("LEFTPADDING", (0, 0), (-1, -1), 0), ("RIGHTPADDING", (0, 0), (0, -1), 6),
@@ -878,6 +880,20 @@ def make_handler(store: Store):
 
         # routes
         def do_GET(self):
+            try:
+                self.route_get()
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            except Exception as e:
+                traceback.print_exc()
+                try:
+                    msg = str(e) if isinstance(e, UserError) else (
+                        "Something went wrong. The details are in ~/Library/Logs/Curious Transcriber.log.")
+                    self.send_json({"error": msg}, 500)
+                except OSError:
+                    pass
+
+        def route_get(self):
             if not self.local_only():
                 return
             u = urlparse(self.path)
@@ -927,7 +943,11 @@ def make_handler(store: Store):
                         "application/vnd.openxmlformats-officedocument.wordprocessingml.document", f"{n}.docx")
                 if fmt == "pdf":
                     p = store.export_paths(t)["pdf"]
-                    build_pdf(t, p)
+                    try:
+                        build_pdf(t, p)
+                    except Exception as e:
+                        traceback.print_exc()
+                        raise UserError("The PDF couldn't be created. The Word, .srt and .txt files are fine.") from e
                     return self.send_bytes(p.read_bytes(), "application/pdf", f"{n}.pdf")
                 if fmt == "copy":
                     return self.send_bytes(build_txt(t).encode(), "text/plain; charset=utf-8")
@@ -1081,6 +1101,12 @@ def make_handler(store: Store):
                     if t:
                         fmt = self.read_json().get("fmt")
                         target = store.export_paths(t).get(fmt) if fmt else None
+                        if target is not None:
+                            failed = store.write_exports(t)
+                            if fmt in failed:
+                                label = {"pdf": "PDF", "docx": "Word document"}.get(fmt, fmt)
+                                return self.send_json({"error": f"The {label} couldn't be created. "
+                                                       "The details are in the log."}, 500)
                         if IS_MAC:
                             if target and target.exists():
                                 subprocess.Popen(["open", str(target)])
