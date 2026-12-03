@@ -994,6 +994,29 @@ def make_handler(store: Store):
                             return self.send_json({"ok": True})
                         return self.send_json({"error": "Original file is no longer available."}, 400)
                     return
+                if len(parts) == 4 and parts[:2] == ["api", "item"] and parts[3] == "fallback-media":
+                    # The browser couldn't play the review media (codec, or the file is gone).
+                    t = self.item(parts[2])
+                    if not t:
+                        return
+                    proxy = Path(t["_dir"]) / "review-audio.m4a"
+                    src = Path(t.get("source_path") or "")
+                    if t.get("media_path") == str(proxy) and proxy.is_file() and not t.get("source_path"):
+                        return self.send_json({"error": "The review audio can't be played."}, 409)
+                    if not t.get("source_path") or not src.is_file():
+                        where = t.get("source_path") or t.get("source_name", "")
+                        return self.send_json({"error": f"Original file not found at {where}. "
+                                               "Reconnect the drive to review against the media."}, 404)
+                    try:
+                        info = probe(src)
+                        make_audio_proxy(src, proxy, info["audio_streams"])
+                    except Exception as e:
+                        traceback.print_exc()
+                        return self.send_json({"error": friendly_error(e)}, 500)
+                    with store.lock:
+                        t["media_path"], t["media_kind"] = str(proxy), "audio"
+                        store.save(t, exports=False)
+                    return self.send_json({"ok": True, "media_kind": "audio"})
                 if len(parts) == 4 and parts[:2] == ["api", "item"] and parts[3] == "reveal":
                     t = self.item(parts[2])
                     if t:

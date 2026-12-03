@@ -66,6 +66,9 @@
   .player video { max-height: 34vh; max-width: 100%; display: block; border-radius: 8px; background: #000; margin-bottom: 8px; }
   .player audio, .player video { width: 100%; }
   .player audio { height: 36px; }
+  .media-msg { font-size: 13px; color: var(--accent); margin-top: 6px; display: none; }
+  .media-msg.on { display: block; }
+  .player video.audio-only { max-height: 40px; background: transparent; }
   .hints { font-size: 11.5px; color: var(--muted); display: flex; gap: 14px; flex-wrap: wrap; margin-top: 6px; }
   .hints kbd { font: 11px var(--mono); background: var(--panel2); border: 1px solid var(--line); border-radius: 4px; padding: 0 4px; }
   .hints u { text-decoration: underline wavy var(--low); text-underline-offset: 3px; }
@@ -251,6 +254,7 @@ async function openItem(id, quiet) {
     <div class="body" id="body">
       <div class="player">
         ${it.media_kind === 'video' ? `<video id="media" src="/media/${id}" controls preload="metadata"></video>` : `<audio id="media" src="/media/${id}" controls preload="metadata"></audio>`}
+        <div class="media-msg" id="mediaMsg"></div>
         <div class="hints">
           <span><kbd>Esc</kbd> play / pause</span><span><kbd>⌘</kbd>+click a word to jump to it</span>
           <span><kbd>⌥</kbd><kbd>←</kbd>/<kbd>→</kbd> back / forward 3s</span>
@@ -367,8 +371,28 @@ function setOffline(on) {
   showSaved();
 }
 
+// The browser couldn't play the review media: switch to an audio proxy if the original is
+// still there, or say clearly that it's missing. The transcript itself is unaffected.
+async function onMediaError(media, id) {
+  const msg = $('#mediaMsg'); if (!msg || !current || current.id !== id) return;
+  const show = text => { msg.textContent = text; msg.classList.add('on'); };
+  if (media.dataset.fellBack) { show("This file can't be played here, but the transcript is fine."); return; }
+  media.dataset.fellBack = '1';
+  show('Preparing audio for playback…');
+  let r = {}, ok = false;
+  try { const res = await fetch(`/api/item/${id}/fallback-media`, { method: 'POST' }); ok = res.ok; r = await res.json(); } catch {}
+  if (!current || current.id !== id) return;
+  if (!ok) { show(r.error || "This file can't be played here, but the transcript is fine."); return; }
+  msg.classList.remove('on');
+  if (media.tagName === 'VIDEO') media.classList.add('audio-only');
+  media.src = `/media/${id}?v=${Date.now()}`;
+  media.load();
+}
+
 function wireReview() {
   const media = $('#media'), body = $('#body');
+  const itemId = current.id;
+  media.addEventListener('error', () => onMediaError(media, itemId));
   $('#name').onchange = e => { if (e.target.value.trim()) queueName(current.id, e.target.value.trim()); };
   document.querySelectorAll('[data-dl]').forEach(b => b.onclick = () => { location.href = `/export/${current.id}/${b.dataset.dl}`; });
   document.querySelectorAll('[data-open]').forEach(b => b.onclick = async () => {
