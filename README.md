@@ -4,7 +4,7 @@ Fast, private transcription for Apple Silicon Macs (M1 or newer) running macOS 1
 Drop in audio or video, get a timecoded transcript to review, then export it to Word, PDF, subtitles (.srt) or plain text.
 Speech recognition is NVIDIA's Parakeet model, running on the Mac's own GPU. Nothing is uploaded.
 
-**[⬇ Download Curious Transcriber for Mac](https://github.com/lksfocus/curious-transcriber/raw/main/download/Curious-Transcriber-mac.zip)** (version 1.1, needs an M1 Mac or newer with macOS 14 or later)
+**[⬇ Download Curious Transcriber for Mac](https://github.com/lksfocus/curious-transcriber/raw/main/download/Curious-Transcriber-mac.zip)** (version 1.2, needs an M1 Mac or newer with macOS 14 or later)
 
 ## Install (once per Mac)
 
@@ -29,6 +29,7 @@ Speech recognition is NVIDIA's Parakeet model, running on the Mac's own GPU. Not
    (Premiere Pro, DaVinci Resolve, Final Cut, YouTube).
 
 Each transcript gets its own folder in **Documents → Transcripts** with the `.docx`, `.pdf`, `.srt` and `.txt`, kept up to date as you edit.
+**Remove from list** takes a transcript off the list; its folder and files stay in Documents → Transcripts.
 Click **Quit** at the bottom left when you're done. Opening the app while it's already running just brings the page back.
 
 ## Good to know
@@ -41,9 +42,10 @@ Click **Quit** at the bottom left when you're done. Opening the app while it's a
 ## For developers
 
 The app is a small Python server (`Curious Transcriber.app/Contents/Resources/app.py`) plus one web page (`ui.html`),
-run with [uv](https://docs.astral.sh/uv/). Run it from source with `uv run app.py` in that folder.
+run with [uv](https://docs.astral.sh/uv/). Run it from source with `uv run --locked app.py` in that folder (exact library versions are in `app.py.lock`);
+`uv run --locked app.py --self-check` runs the built-in checks.
 Set `TRANSCRIBER_FAKE=1` to test the interface without the model (works on any OS).
-Options: `TRANSCRIBER_OUTPUT` (save folder), `TRANSCRIBER_PORT` (default 8765), `TRANSCRIBER_MODEL`.
+Options: `TRANSCRIBER_OUTPUT` (save folder), `TRANSCRIBER_PORT` (default: the first free port from 8765), `TRANSCRIBER_MODEL`.
 Logo and icon source files are in `brand/`.
 
 Speech model: [nvidia/parakeet-tdt-0.6b-v3](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3) (CC-BY-4.0), via
