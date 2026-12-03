@@ -600,13 +600,18 @@ class Store:
         self.uploads = 0               # uploads in progress
         for f in sorted(root.glob("*/transcript.json")):
             try:
-                t = json.loads(f.read_text())
+                t = json.loads(f.read_text(encoding="utf-8"))
                 # transcript.json is a file on disk anyone could edit: don't trust it blindly.
                 if not isinstance(t, dict) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", str(t.get("id", ""))):
                     print(f"Skipping {f}: it doesn't look like a Curious Transcriber transcript.")
                     continue
                 if not isinstance(t.get("paragraphs"), list):
                     t["paragraphs"] = []
+                for k, v in (("created", ""), ("name", f.parent.name), ("status", "error"),
+                             ("progress", 0), ("duration", 0), ("source_path", ""), ("uploaded", False),
+                             ("source_name", f.parent.name), ("error", None), ("media_kind", "audio"),
+                             ("media_path", "")):
+                    t.setdefault(k, v)
                 t["_dir"] = str(f.parent)
                 if t["status"] not in ("done", "error"):
                     # Interrupted (quit, crash, power cut). Re-queue it once; if it was already
@@ -676,7 +681,7 @@ class Store:
         d.mkdir(parents=True, exist_ok=True)
         data = {k: v for k, v in t.items() if not k.startswith("_")}
         tmp = d / "transcript.json.tmp"
-        tmp.write_text(json.dumps(data, indent=1, ensure_ascii=False))
+        tmp.write_text(json.dumps(data, indent=1, ensure_ascii=False), encoding="utf-8")
         tmp.replace(d / "transcript.json")
         if exports and t["status"] == "done":
             self.write_exports(t)
@@ -958,6 +963,7 @@ def make_handler(store: Store):
                     return self.send_json({
                         "items": [store.summary(t) for t in items],
                         "engine": store.engine_status, "engineError": store.engine_error,
+                        "lowConfidence": LOW_CONFIDENCE,
                         "output": str(store.root),
                         "fake": FAKE, "canPick": IS_MAC, "model": MODEL_ID,
                     })
@@ -1100,11 +1106,6 @@ def make_handler(store: Store):
                                         p["text"], p["edited"] = new, True
                                 if "speaker" in edit:
                                     p["speaker"] = edit["speaker"].strip()[:60]
-                        if data.get("renameSpeaker"):
-                            old, new = data["renameSpeaker"]
-                            for p in t["paragraphs"]:
-                                if p.get("speaker") == old:
-                                    p["speaker"] = new
                         store.save(t)
                         # Renamed: the exports were just written under the new name, so remove
                         # the ones with the old name (only ever our own export files).
