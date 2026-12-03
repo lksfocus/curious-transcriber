@@ -276,6 +276,14 @@ def build_txt(t: dict) -> str:
     return "\n".join(lines)
 
 
+_XML_BAD = re.compile("[^\x09\x0A\x0D\x20-\uD7FF\uE000-\uFFFD\U00010000-\U0010FFFF]")
+
+
+def xml_safe(text) -> str:
+    """Remove characters that Word/PDF (XML) can't hold, e.g. control characters from a file name."""
+    return _XML_BAD.sub("", str(text))
+
+
 def build_docx(t: dict, dest: Path) -> None:
     from docx import Document
     from docx.enum.text import WD_LINE_SPACING
@@ -288,13 +296,13 @@ def build_docx(t: dict, dest: Path) -> None:
     st.paragraph_format.space_after = Pt(10)
     st.paragraph_format.line_spacing_rule = WD_LINE_SPACING.ONE_POINT_FIVE
 
-    h = doc.add_heading(t["name"], level=1)
+    h = doc.add_heading(xml_safe(t["name"]), level=1)
     for r in h.runs:
         r.font.name = "Arial"
     meta = doc.add_paragraph()
-    mr = meta.add_run(
+    mr = meta.add_run(xml_safe(
         f"Source: {t['source_name']}   ·   Duration: {tc(t.get('duration', 0))}   ·   "
-        f"Transcribed {t['created'][:10]}")
+        f"Transcribed {t['created'][:10]}"))
     mr.font.size = Pt(9)
     mr.font.color.rgb = RGBColor(0x77, 0x77, 0x77)
 
@@ -305,9 +313,9 @@ def build_docx(t: dict, dest: Path) -> None:
         r.font.size = Pt(9)
         r.font.color.rgb = RGBColor(0x2B, 0x6C, 0xB0)
         if p.get("speaker", "").strip():
-            sr = para.add_run(p["speaker"].strip().upper() + ":  ")
+            sr = para.add_run(xml_safe(p["speaker"].strip().upper()) + ":  ")
             sr.bold = True
-        para.add_run(p["text"].strip())
+        para.add_run(xml_safe(p["text"].strip()))
     doc.save(str(dest))
 
 
@@ -337,7 +345,10 @@ def pdf_fonts() -> tuple[str, str]:
 
 
 def build_pdf(t: dict, dest: Path) -> None:
-    from xml.sax.saxutils import escape as x
+    from xml.sax.saxutils import escape
+
+    def x(text):
+        return escape(xml_safe(text))
     from reportlab.lib import colors
     from reportlab.lib.pagesizes import A4
     from reportlab.lib.styles import ParagraphStyle
@@ -356,7 +367,7 @@ def build_pdf(t: dict, dest: Path) -> None:
         canvas.saveState()
         canvas.setFont(reg, 7.5)
         canvas.setFillColor(muted)
-        canvas.drawString(20 * mm, 12 * mm, t["name"][:90])
+        canvas.drawString(20 * mm, 12 * mm, xml_safe(t["name"])[:90])
         canvas.drawRightString(A4[0] - 20 * mm, 12 * mm, f"Page {doc.page}")
         canvas.restoreState()
 
@@ -387,7 +398,7 @@ def build_pdf(t: dict, dest: Path) -> None:
         story.append(table)
 
     doc = SimpleDocTemplate(str(dest), pagesize=A4, leftMargin=20 * mm, rightMargin=20 * mm,
-                            topMargin=18 * mm, bottomMargin=20 * mm, title=t["name"],
+                            topMargin=18 * mm, bottomMargin=20 * mm, title=xml_safe(t["name"]),
                             author="Curious Transcriber")
     doc.build(story, onFirstPage=footer, onLaterPages=footer)
 
@@ -435,7 +446,8 @@ class Store:
         return d
 
     def add(self, source: Path, display_name: str, uploaded: bool) -> dict:
-        stem = Path(display_name).stem
+        display_name = re.sub(r"[\x00-\x1f\x7f]", "", display_name) or "Untitled"
+        stem = Path(display_name).stem or "Untitled"
         d = self.folder_for(stem)
         t = {
             "id": new_id(), "name": stem, "source_name": display_name,
@@ -465,15 +477,23 @@ class Store:
         d, n = Path(t["_dir"]), safe_name(t["name"])
         return {"docx": d / f"{n}.docx", "pdf": d / f"{n}.pdf", "srt": d / f"{n}.srt", "txt": d / f"{n}.txt"}
 
-    def write_exports(self, t: dict) -> None:
-        paths = self.export_paths(t)
-        build_docx(t, paths["docx"])
-        try:
-            build_pdf(t, paths["pdf"])
-        except Exception:
-            traceback.print_exc()
-        paths["srt"].write_text(build_srt(t["paragraphs"]), encoding="utf-8")
-        paths["txt"].write_text(build_txt(t), encoding="utf-8")
+    def write_exports(self, t: dict) -> list[str]:
+        """Write each export file. A failure in one never stops the others, the save, or the job."""
+        paths, failed = self.export_paths(t), []
+        builders = {
+            "docx": lambda p: build_docx(t, p),
+            "pdf": lambda p: build_pdf(t, p),
+            "srt": lambda p: p.write_text(build_srt(t["paragraphs"]), encoding="utf-8"),
+            "txt": lambda p: p.write_text(build_txt(t), encoding="utf-8"),
+        }
+        for fmt, build in builders.items():
+            try:
+                build(paths[fmt])
+            except Exception:
+                print(f"Could not write {fmt} for {t['name']!r}:")
+                traceback.print_exc()
+                failed.append(fmt)
+        return failed
 
     def summary(self, t: dict) -> dict:
         return {k: t[k] for k in ("id", "name", "source_name", "status", "progress", "error",
@@ -728,8 +748,9 @@ def make_handler(store: Store):
                         return
                     data = self.read_json()
                     with store.lock:
-                        if "name" in data and data["name"].strip():
-                            t["name"] = data["name"].strip()[:120]
+                        new_name = re.sub(r"[\x00-\x1f\x7f]", "", str(data.get("name") or "")).strip()
+                        if new_name:
+                            t["name"] = new_name[:120]
                         for edit in data.get("paragraphs", []):
                             i = edit["index"]
                             if 0 <= i < len(t["paragraphs"]):
