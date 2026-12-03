@@ -825,18 +825,41 @@ def make_handler(store: Store):
             if Path(name).suffix.lower() not in MEDIA_EXT:
                 # still accept it, ffmpeg may cope, but warn in the log
                 print(f"Note: unusual file type {name}")
-            length = int(self.headers.get("Content-Length") or 0)
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                length = 0
+            if length <= 0:
+                self.close_connection = True
+                return self.send_json({"error": f"{name} looks empty, so it wasn't added."}, 400)
             incoming = store.root / ".incoming"
             incoming.mkdir(exist_ok=True)
             dest = incoming / f"{new_id()}-{safe_name(name)}"
-            with open(dest, "wb") as f:
-                remaining = length
-                while remaining > 0:
-                    chunk = self.rfile.read(min(4 << 20, remaining))
-                    if not chunk:
-                        break
-                    f.write(chunk)
-                    remaining -= len(chunk)
+            received = 0
+            try:
+                with open(dest, "wb") as f:
+                    while received < length:
+                        chunk = self.rfile.read(min(4 << 20, length - received))
+                        if not chunk:
+                            break
+                        f.write(chunk)
+                        received += len(chunk)
+            except OSError as e:
+                dest.unlink(missing_ok=True)
+                self.close_connection = True
+                print(f"Upload of {name} failed: {e!r}")
+                msg = (f"There isn't enough disk space to add {name}." if getattr(e, "errno", None) == 28
+                       else f"{name} couldn't be added ({e.strerror or e}).")
+                return self.send_json({"error": msg}, 507 if getattr(e, "errno", None) == 28 else 500)
+            if received < length:
+                # The connection dropped part-way: don't transcribe half a file as if it were whole.
+                dest.unlink(missing_ok=True)
+                self.close_connection = True
+                print(f"Upload of {name} was cut off ({received} of {length} bytes); discarded.")
+                try:
+                    return self.send_json({"error": f"Adding {name} was interrupted. Please try again."}, 400)
+                except OSError:
+                    return
             t = store.add(dest, name, uploaded=True)
             self.send_json({"id": t["id"]})
 

@@ -122,7 +122,7 @@ let canPick = false;
 
 const tc = s => { s = Math.max(0, Math.floor(s)); const h = Math.floor(s/3600), m = Math.floor(s%3600/60), x = s%60; return [h,m,x].map(n=>String(n).padStart(2,'0')).join(':'); };
 const esc = s => String(s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
-const toast = msg => { const t = $('#toast'); t.textContent = msg; t.classList.add('on'); clearTimeout(toast.t); toast.t = setTimeout(() => t.classList.remove('on'), 1800); };
+const toast = (msg, ms = 1800) => { const t = $('#toast'); t.textContent = msg; t.classList.add('on'); clearTimeout(toast.t); toast.t = setTimeout(() => t.classList.remove('on'), ms); };
 const post = (url, body) => fetch(url, { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(body || {}) }).then(r => r.json());
 
 const statusText = it => ({
@@ -197,10 +197,16 @@ function upload(file) {
   xhr.upload.onprogress = e => { if (e.lengthComputable) { uploads[key].pct = Math.round(e.loaded / e.total * 100); renderList(); } };
   xhr.onload = () => {
     delete uploads[key];
-    try { const r = JSON.parse(xhr.responseText); if (!selected) { selected = r.id; current = null; } } catch {}
+    let r = {};
+    try { r = JSON.parse(xhr.responseText); } catch {}
+    if (xhr.status >= 200 && xhr.status < 300 && r.id) {
+      if (!selected) { selected = r.id; current = null; }
+    } else {
+      toast(r.error || `Couldn't add ${file.name}. Please try again.`, 6000);
+    }
     refresh();
   };
-  xhr.onerror = () => { delete uploads[key]; toast('Could not add ' + file.name); renderList(); };
+  xhr.onerror = () => { delete uploads[key]; toast(`Couldn't add ${file.name}: Curious Transcriber may have stopped.`, 6000); renderList(); };
   xhr.send(file);
 }
 
