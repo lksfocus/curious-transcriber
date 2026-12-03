@@ -1,0 +1,51 @@
+#!/bin/bash
+# Curious Transcriber launcher: starts the local transcription server and opens it in the browser.
+RES="$(cd "$(dirname "$0")/../Resources" && pwd)"
+SUPPORT="$HOME/Library/Application Support/Curious Transcriber"
+LOG="$HOME/Library/Logs/Curious Transcriber.log"
+PORT="${TRANSCRIBER_PORT:-8765}"
+URL="http://127.0.0.1:$PORT/"
+mkdir -p "$SUPPORT" "$HOME/Library/Logs"
+export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+
+say_note() { osascript -e "display notification \"$1\" with title \"Curious Transcriber\"" >/dev/null 2>&1; }
+fail() {
+  osascript -e "display dialog \"$1\" with title \"Curious Transcriber\" buttons {\"Show log\", \"OK\"} default button \"OK\" with icon stop" \
+            -e "if button returned of result is \"Show log\" then do shell script \"open -a Console '$LOG'\"" >/dev/null 2>&1
+  exit 1
+}
+
+# Already running? Just bring the page up.
+if curl -fs -m 2 "${URL}api/ping" 2>/dev/null | grep -q curious-transcriber; then
+  open "$URL"; exit 0
+fi
+
+if [ "$(uname -m)" != "arm64" ]; then
+  fail "Curious Transcriber needs an Apple Silicon Mac (M1 or newer)."
+fi
+
+{ echo; echo "=== $(date) ==="; } >>"$LOG"
+
+if ! command -v uv >/dev/null 2>&1; then
+  say_note "Setting up for the first time. This takes a few minutes, and your browser will open when it's ready."
+  curl -LsSf https://astral.sh/uv/install.sh | env UV_NO_MODIFY_PATH=1 sh >>"$LOG" 2>&1 \
+    || fail "First-time setup couldn't finish. Check you're online, then open the app again."
+fi
+
+if [ ! -f "$SUPPORT/ready" ]; then
+  say_note "Getting ready. The first start downloads the speech model (about 2.5 GB). Your browser will open shortly."
+fi
+
+cd "$RES" || fail "The app's files are missing. Try downloading it again."
+TRANSCRIBER_PORT="$PORT" nohup uv run --quiet --python 3.12 app.py >>"$LOG" 2>&1 &
+SERVER=$!
+
+# Wait for the server (first run installs Python + libraries, which can take a few minutes).
+for _ in $(seq 1 600); do
+  if ! kill -0 "$SERVER" 2>/dev/null; then
+    fail "Curious Transcriber stopped unexpectedly. Choose Show log to see why."
+  fi
+  if curl -fs -m 1 "${URL}api/ping" >/dev/null 2>&1; then exit 0; fi   # app.py opens the browser itself
+  sleep 1
+done
+fail "Curious Transcriber is taking too long to start. Choose Show log to see what's happening."

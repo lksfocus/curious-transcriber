@@ -1,0 +1,754 @@
+# /// script
+# requires-python = ">=3.10,<3.14"
+# dependencies = [
+#   "parakeet-mlx>=0.8",
+#   "python-docx>=1.1",
+#   "imageio-ffmpeg>=0.5",
+# ]
+# ///
+"""
+Curious Transcriber: local, private transcription for Apple Silicon Macs.
+Speech recognition by NVIDIA Parakeet (TDT 0.6B v3) running on MLX.
+
+Runs a small web page on this Mac only (127.0.0.1). Audio never leaves the machine.
+Start it with Curious Transcriber.app, or:  uv run app.py
+"""
+
+from __future__ import annotations
+
+import json
+import mimetypes
+import os
+import platform
+import queue
+import random
+import re
+import shutil
+import socket
+import string
+import subprocess
+import sys
+import threading
+import time
+import traceback
+import webbrowser
+from datetime import datetime
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, quote, unquote, urlparse
+
+APP_DIR = Path(__file__).resolve().parent
+OUT_ROOT = Path(os.environ.get("TRANSCRIBER_OUTPUT", Path.home() / "Documents" / "Transcripts"))
+MODEL_ID = os.environ.get("TRANSCRIBER_MODEL", "mlx-community/parakeet-tdt-0.6b-v3")
+SUPPORT_DIR = Path(os.environ.get("TRANSCRIBER_SUPPORT",
+                   Path.home() / "Library" / "Application Support" / "Curious Transcriber"))
+FAKE = os.environ.get("TRANSCRIBER_FAKE") == "1"  # test mode without the model
+IS_MAC = sys.platform == "darwin"
+
+# Files a browser can play directly in the review pane (otherwise we make an audio proxy).
+PLAYABLE = {".mp4", ".m4v", ".mov", ".m4a", ".mp3", ".wav", ".aac", ".webm"}
+MEDIA_EXT = PLAYABLE | {".mxf", ".mkv", ".avi", ".flac", ".ogg", ".opus", ".aif", ".aiff",
+                        ".wma", ".mts", ".m2ts", ".3gp", ".caf", ".mpg", ".mpeg"}
+
+LOW_CONFIDENCE = 0.6   # words below this are underlined for review
+PARA_GAP = 2.0         # seconds of silence that starts a new paragraph
+PARA_MAX_SECONDS = 60
+PARA_MAX_WORDS = 140
+
+
+# --------------------------------------------------------------------------- ffmpeg
+
+def setup_ffmpeg() -> str:
+    """Use the system ffmpeg if there is one, otherwise the bundled one from imageio-ffmpeg."""
+    found = shutil.which("ffmpeg")
+    if found:
+        return found
+    import imageio_ffmpeg
+    exe = imageio_ffmpeg.get_ffmpeg_exe()
+    bindir = SUPPORT_DIR / "bin"   # app bundle may be read-only, so not next to app.py
+    bindir.mkdir(parents=True, exist_ok=True)
+    link = bindir / "ffmpeg"
+    if not link.exists():
+        try:
+            link.symlink_to(exe)
+        except OSError:
+            shutil.copy2(exe, link)
+    os.environ["PATH"] = f"{bindir}{os.pathsep}{os.environ.get('PATH', '')}"
+    return str(link)
+
+
+FFMPEG = "ffmpeg"
+
+
+def media_duration(path: Path) -> float:
+    """Duration in seconds, read from ffmpeg's banner (ffprobe is not always available)."""
+    p = subprocess.run([FFMPEG, "-hide_banner", "-i", str(path)], capture_output=True, text=True)
+    m = re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", p.stderr)
+    if not m:
+        return 0.0
+    h, mi, s = m.groups()
+    return int(h) * 3600 + int(mi) * 60 + float(s)
+
+
+def has_video(path: Path) -> bool:
+    p = subprocess.run([FFMPEG, "-hide_banner", "-i", str(path)], capture_output=True, text=True)
+    return bool(re.search(r"Stream #.*Video:(?!.*attached pic)", p.stderr))
+
+
+def make_audio_proxy(src: Path, dst: Path) -> None:
+    subprocess.run([FFMPEG, "-nostdin", "-y", "-loglevel", "error", "-i", str(src), "-vn",
+                    "-ac", "1", "-c:a", "aac", "-b:a", "96k", str(dst)], check=True)
+
+
+# --------------------------------------------------------------------------- engine
+
+class Engine:
+    def __init__(self):
+        self.model = None
+
+    def load(self, status_cb):
+        if self.model is not None or FAKE:
+            return
+        first = not (SUPPORT_DIR / "ready").exists()
+        status_cb("First start: downloading the speech model (about 2.5 GB). This only happens once…"
+                  if first else "Loading the speech model…")
+        from parakeet_mlx import from_pretrained
+        self.model = from_pretrained(MODEL_ID)
+
+    def transcribe(self, path: Path, progress_cb) -> list[dict]:
+        """Returns a list of sentences: {start, end, text, words:[[word, start, end, conf], ...]}"""
+        if FAKE:
+            return fake_transcribe(path, progress_cb)
+        result = self.model.transcribe(
+            str(path), chunk_duration=120.0, overlap_duration=15.0,
+            chunk_callback=lambda cur, total: progress_cb(cur / max(total, 1)),
+        )
+        sentences = []
+        for s in result.sentences:
+            words = tokens_to_words(s.tokens)
+            if words:
+                sentences.append({"start": s.start, "end": s.end, "text": s.text.strip(), "words": words})
+        return sentences
+
+
+def tokens_to_words(tokens) -> list[list]:
+    words: list[list] = []
+    for t in tokens:
+        txt = t.text
+        if not txt:
+            continue
+        if txt.startswith(" ") or not words:
+            words.append([txt.strip(), t.start, t.end, [t.confidence]])
+        else:  # continuation of the current word (sub-word piece or punctuation)
+            words[-1][0] += txt
+            words[-1][2] = t.end
+            words[-1][3].append(t.confidence)
+    out = []
+    for w, s, e, confs in words:
+        if not w:
+            continue
+        out.append([w, round(s, 3), round(e, 3), round(min(confs), 3)])
+    return out
+
+
+def fake_transcribe(path: Path, progress_cb) -> list[dict]:
+    """Stand-in engine for testing the app without the model."""
+    lines = [
+        "So tell me a little bit about how the project started.",
+        "Well, it began back in twenty nineteen when we were filming down on the coast.",
+        "We had no budget, just two cameras and a borrowed drone.",
+        "The light that morning was unbelievable, honestly the best we've ever had.",
+        "And that's really what convinced the client to commission the full series.",
+        "Looking back I think the constraints made us more creative, not less.",
+    ]
+    dur = media_duration(path) or 90.0
+    sentences, t, i = [], 0.4, 0
+    while t < dur - 2:
+        text = lines[i % len(lines)]
+        words = []
+        for w in text.split():
+            wd = 0.18 + 0.03 * len(w)
+            conf = 0.45 if random.random() < 0.06 else 0.97
+            words.append([w, round(t, 3), round(t + wd, 3), conf])
+            t += wd + 0.05
+        sentences.append({"start": words[0][1], "end": words[-1][2], "text": text, "words": words})
+        t += 2.6 if i % 3 == 2 else 0.5
+        i += 1
+        progress_cb(min(t / dur, 1.0))
+        time.sleep(0.05)
+    return sentences
+
+
+def group_paragraphs(sentences: list[dict]) -> list[dict]:
+    paras: list[dict] = []
+    for s in sentences:
+        cur = paras[-1] if paras else None
+        if (cur is None or s["start"] - cur["end"] > PARA_GAP
+                or s["end"] - cur["start"] > PARA_MAX_SECONDS
+                or len(cur["words"]) + len(s["words"]) > PARA_MAX_WORDS):
+            paras.append({"start": s["start"], "end": s["end"], "speaker": "",
+                          "text": s["text"], "words": list(s["words"]), "edited": False})
+        else:
+            cur["end"] = s["end"]
+            cur["text"] += " " + s["text"]
+            cur["words"].extend(s["words"])
+    for p in paras:
+        p["start"], p["end"] = round(p["start"], 3), round(p["end"], 3)
+    return paras
+
+
+# --------------------------------------------------------------------------- formatting
+
+def tc(seconds: float, ms: bool = False) -> str:
+    seconds = max(0.0, seconds)
+    h, rem = divmod(int(seconds), 3600)
+    m, s = divmod(rem, 60)
+    if ms:
+        return f"{h:02d}:{m:02d}:{s:02d},{int(round((seconds - int(seconds)) * 1000)) % 1000:03d}"
+    return f"{h:02d}:{m:02d}:{s:02d}"
+
+
+def para_word_timings(p: dict) -> list[tuple[str, float, float]]:
+    """Word timings for a paragraph, adapted to the edited text if the user changed it."""
+    orig = p.get("words") or []
+    text_words = p["text"].split()
+    if not text_words:
+        return []
+    if not orig:
+        span = max(p["end"] - p["start"], 0.01)
+        step = span / len(text_words)
+        return [(w, p["start"] + i * step, p["start"] + (i + 1) * step) for i, w in enumerate(text_words)]
+    if [w[0] for w in orig] == text_words or len(orig) == len(text_words):
+        return [(tw, o[1], o[2]) for tw, o in zip(text_words, orig)]
+    # Edited: map each new word proportionally onto the original timings.
+    n, m = len(text_words), len(orig)
+    out = []
+    for i, w in enumerate(text_words):
+        a = orig[min(int(i * m / n), m - 1)]
+        b = orig[min(int((i + 1) * m / n) - 1, m - 1)] if (i + 1) * m // n > i * m // n else a
+        out.append((w, a[1], max(a[2], b[2])))
+    return out
+
+
+def build_srt(paras: list[dict], offset: float = 0.0) -> str:
+    MAX_LINE, MAX_CHARS, MAX_DUR = 42, 84, 6.0
+    cues = []
+    for p in paras:
+        cue: list[tuple[str, float, float]] = []
+        words = para_word_timings(p)
+        for idx, (w, s, e) in enumerate(words):
+            if cue:
+                text_len = len(" ".join(x[0] for x in cue)) + 1 + len(w)
+                gap = s - cue[-1][2]
+                if text_len > MAX_CHARS or e - cue[0][1] > MAX_DUR or gap > 0.8:
+                    cues.append(cue)
+                    cue = []
+            cue.append((w, s, e))
+            if re.search(r"[.!?]$", w) and len(" ".join(x[0] for x in cue)) > 20:
+                cues.append(cue)
+                cue = []
+        if cue:
+            cues.append(cue)
+    out = []
+    for i, cue in enumerate(cues, 1):
+        text = " ".join(x[0] for x in cue)
+        if len(text) > MAX_LINE:  # split into two balanced lines
+            words = text.split()
+            best, best_diff = 1, 10**9
+            for k in range(1, len(words)):
+                a, b = " ".join(words[:k]), " ".join(words[k:])
+                if max(len(a), len(b)) < best_diff:
+                    best, best_diff = k, max(len(a), len(b))
+            text = " ".join(words[:best]) + "\n" + " ".join(words[best:])
+        start, end = cue[0][1] + offset, max(cue[-1][2], cue[0][1] + 0.7) + offset
+        out.append(f"{i}\n{tc(start, True)} --> {tc(end, True)}\n{text}\n")
+    return "\n".join(out)
+
+
+def build_txt(t: dict) -> str:
+    lines = [t["name"], f"Source: {t['source_name']}  ·  Duration: {tc(t.get('duration', 0))}", ""]
+    for p in t["paragraphs"]:
+        who = f"{p['speaker'].strip()}: " if p.get("speaker", "").strip() else ""
+        lines.append(f"[{tc(p['start'])}] {who}{p['text'].strip()}")
+        lines.append("")
+    return "\n".join(lines)
+
+
+def build_docx(t: dict, dest: Path) -> None:
+    from docx import Document
+    from docx.enum.text import WD_LINE_SPACING
+    from docx.shared import Pt, RGBColor
+
+    doc = Document()
+    st = doc.styles["Normal"]
+    st.font.name = "Arial"
+    st.font.size = Pt(11)
+    st.paragraph_format.space_after = Pt(10)
+    st.paragraph_format.line_spacing_rule = WD_LINE_SPACING.ONE_POINT_FIVE
+
+    h = doc.add_heading(t["name"], level=1)
+    for r in h.runs:
+        r.font.name = "Arial"
+    meta = doc.add_paragraph()
+    mr = meta.add_run(
+        f"Source: {t['source_name']}   ·   Duration: {tc(t.get('duration', 0))}   ·   "
+        f"Transcribed {t['created'][:10]}")
+    mr.font.size = Pt(9)
+    mr.font.color.rgb = RGBColor(0x77, 0x77, 0x77)
+
+    for p in t["paragraphs"]:
+        para = doc.add_paragraph()
+        r = para.add_run(f"[{tc(p['start'])}]  ")
+        r.bold = True
+        r.font.size = Pt(9)
+        r.font.color.rgb = RGBColor(0x2B, 0x6C, 0xB0)
+        if p.get("speaker", "").strip():
+            sr = para.add_run(p["speaker"].strip().upper() + ":  ")
+            sr.bold = True
+        para.add_run(p["text"].strip())
+    doc.save(str(dest))
+
+
+# --------------------------------------------------------------------------- store
+
+def new_id() -> str:
+    return "".join(random.choices(string.ascii_lowercase + string.digits, k=10))
+
+
+def safe_name(name: str) -> str:
+    name = re.sub(r'[\\/:*?"<>|\x00-\x1f]', "_", name).strip(" .")
+    return name[:120] or "Transcript"
+
+
+class Store:
+    def __init__(self, root: Path):
+        self.root = root
+        root.mkdir(parents=True, exist_ok=True)
+        self.items: dict[str, dict] = {}
+        self.lock = threading.RLock()
+        self.queue: "queue.Queue[str]" = queue.Queue()
+        self.engine_status = "Ready"
+        for f in sorted(root.glob("*/transcript.json")):
+            try:
+                t = json.loads(f.read_text())
+                t["_dir"] = str(f.parent)
+                if t["status"] not in ("done", "error"):
+                    src = Path(t.get("source_path", ""))
+                    if src.exists():
+                        t["status"], t["progress"] = "queued", 0
+                        self.queue.put(t["id"])
+                    else:
+                        t["status"], t["error"] = "error", "Interrupted, and the original file is gone."
+                self.items[t["id"]] = t
+            except Exception:
+                traceback.print_exc()
+
+    def folder_for(self, stem: str) -> Path:
+        base = safe_name(stem)
+        d, n = self.root / base, 2
+        while d.exists():
+            d, n = self.root / f"{base} ({n})", n + 1
+        d.mkdir(parents=True)
+        return d
+
+    def add(self, source: Path, display_name: str, uploaded: bool) -> dict:
+        stem = Path(display_name).stem
+        d = self.folder_for(stem)
+        t = {
+            "id": new_id(), "name": stem, "source_name": display_name,
+            "source_path": str(source), "uploaded": uploaded,
+            "media_path": "", "media_kind": "audio",
+            "created": datetime.now().isoformat(timespec="seconds"),
+            "status": "queued", "progress": 0, "error": "", "duration": 0,
+            "paragraphs": [], "_dir": str(d),
+        }
+        with self.lock:
+            self.items[t["id"]] = t
+            self.save(t, exports=False)
+        self.queue.put(t["id"])
+        return t
+
+    def save(self, t: dict, exports: bool = True) -> None:
+        d = Path(t["_dir"])
+        d.mkdir(parents=True, exist_ok=True)
+        data = {k: v for k, v in t.items() if not k.startswith("_")}
+        tmp = d / "transcript.json.tmp"
+        tmp.write_text(json.dumps(data, indent=1, ensure_ascii=False))
+        tmp.replace(d / "transcript.json")
+        if exports and t["status"] == "done":
+            self.write_exports(t)
+
+    def export_paths(self, t: dict) -> dict[str, Path]:
+        d, n = Path(t["_dir"]), safe_name(t["name"])
+        return {"docx": d / f"{n}.docx", "srt": d / f"{n}.srt", "txt": d / f"{n}.txt"}
+
+    def write_exports(self, t: dict) -> None:
+        paths = self.export_paths(t)
+        build_docx(t, paths["docx"])
+        paths["srt"].write_text(build_srt(t["paragraphs"]), encoding="utf-8")
+        paths["txt"].write_text(build_txt(t), encoding="utf-8")
+
+    def summary(self, t: dict) -> dict:
+        return {k: t[k] for k in ("id", "name", "source_name", "status", "progress", "error",
+                                  "created", "duration", "media_kind")} | {"folder": t["_dir"]}
+
+
+# --------------------------------------------------------------------------- worker
+
+def worker(store: Store, engine: Engine) -> None:
+    def engine_msg(msg):
+        store.engine_status = msg
+    try:  # load the model straight away, so it's ready by the time a file is added
+        engine.load(engine_msg)
+        (SUPPORT_DIR / "ready").touch()
+    except Exception as e:
+        traceback.print_exc()
+        store.engine_status = f"Could not load the speech model: {e}"[:300]
+    else:
+        store.engine_status = "Ready"
+    while True:
+        tid = store.queue.get()
+        t = store.items.get(tid)
+        if not t or t["status"] == "done":
+            continue
+        try:
+            src = Path(t["source_path"])
+            t["status"], t["progress"], t["error"] = "preparing", 0, ""
+
+            t["status"] = "loading"
+            engine.load(engine_msg)
+            store.engine_status = "Ready"
+            t["duration"] = round(media_duration(src), 2)
+
+            # Review media: original file if the browser can play it, else a small audio proxy.
+            d = Path(t["_dir"])
+            if not t["uploaded"] and src.suffix.lower() in PLAYABLE:
+                t["media_path"] = str(src)
+                t["media_kind"] = "video" if has_video(src) else "audio"
+            else:
+                proxy = d / "review-audio.m4a"
+                make_audio_proxy(src, proxy)
+                t["media_path"], t["media_kind"] = str(proxy), "audio"
+
+            t["status"] = "transcribing"
+            started = time.time()
+
+            def progress_cb(frac):
+                t["progress"] = round(min(max(frac, 0), 1) * 100, 1)
+
+            sentences = engine.transcribe(src, progress_cb)
+            t["paragraphs"] = group_paragraphs(sentences)
+            t["elapsed"] = round(time.time() - started, 1)
+            t["status"], t["progress"] = "done", 100
+            store.save(t)
+            if t["uploaded"]:  # the copy we received from the browser isn't needed any more
+                try:
+                    src.unlink()
+                except OSError:
+                    pass
+                t["source_path"] = ""
+                store.save(t, exports=False)
+            print(f"✓ {t['name']}: {tc(t['duration'])} transcribed in {t['elapsed']}s")
+        except Exception as e:
+            traceback.print_exc()
+            t["status"], t["error"] = "error", str(e)[:500]
+            store.engine_status = "Ready"
+            store.save(t, exports=False)
+
+
+# --------------------------------------------------------------------------- http
+
+def pick_files_mac() -> list[str]:
+    script = [
+        'tell application "System Events"', "activate",
+        'set fs to choose file with prompt "Choose audio or video to transcribe" with multiple selections allowed',
+        "end tell",
+        'set out to ""',
+        "repeat with f in fs", "set out to out & POSIX path of f & linefeed", "end repeat",
+        "return out",
+    ]
+    args = ["osascript"]
+    for line in script:
+        args += ["-e", line]
+    p = subprocess.run(args, capture_output=True, text=True)
+    return [l for l in p.stdout.splitlines() if l.strip()]
+
+
+def make_handler(store: Store):
+    ui_path = APP_DIR / "ui.html"
+
+    class H(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *a):
+            pass
+
+        # helpers
+        def send_json(self, obj, code=200):
+            body = json.dumps(obj, ensure_ascii=False).encode()
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def send_bytes(self, body: bytes, ctype: str, filename: str | None = None):
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            if filename:
+                self.send_header("Content-Disposition", f"attachment; filename*=UTF-8''{quote(filename)}")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def read_json(self):
+            n = int(self.headers.get("Content-Length") or 0)
+            return json.loads(self.rfile.read(n) or b"{}")
+
+        def item(self, tid):
+            t = store.items.get(tid)
+            if not t:
+                self.send_json({"error": "not found"}, 404)
+            return t
+
+        def local_only(self) -> bool:
+            # Blocks other web pages from driving this app (DNS rebinding / cross-site requests).
+            host = (self.headers.get("Host") or "").split(":")[0]
+            if host not in ("127.0.0.1", "localhost"):
+                self.send_json({"error": "forbidden"}, 403)
+                return False
+            origin = self.headers.get("Origin")
+            if self.command == "POST" and origin and urlparse(origin).hostname not in ("127.0.0.1", "localhost"):
+                self.send_json({"error": "forbidden"}, 403)
+                return False
+            return True
+
+        # routes
+        def do_GET(self):
+            if not self.local_only():
+                return
+            u = urlparse(self.path)
+            q = parse_qs(u.query)
+            parts = [unquote(p) for p in u.path.strip("/").split("/") if p]
+            if not parts:
+                return self.send_bytes(ui_path.read_bytes(), "text/html; charset=utf-8")
+            if parts == ["api", "ping"]:
+                return self.send_json({"app": "curious-transcriber"})
+            if len(parts) == 1 and parts[0] in ("logo.svg", "mark.svg"):
+                return self.send_bytes((APP_DIR / parts[0]).read_bytes(), "image/svg+xml")
+            if parts == ["api", "state"]:
+                with store.lock:
+                    items = sorted(store.items.values(), key=lambda t: t["created"], reverse=True)
+                    return self.send_json({
+                        "items": [store.summary(t) for t in items],
+                        "engine": store.engine_status, "output": str(store.root),
+                        "fake": FAKE, "canPick": IS_MAC, "model": MODEL_ID,
+                    })
+            if len(parts) == 3 and parts[:2] == ["api", "item"]:
+                t = self.item(parts[2])
+                if t:
+                    return self.send_json(store.summary(t) | {"paragraphs": t["paragraphs"],
+                                                              "elapsed": t.get("elapsed")})
+                return
+            if len(parts) == 2 and parts[0] == "media":
+                t = self.item(parts[1])
+                if t:
+                    return self.serve_file(Path(t["media_path"]))
+                return
+            if len(parts) == 3 and parts[0] == "export":
+                t = self.item(parts[1])
+                if not t:
+                    return
+                fmt, n = parts[2], safe_name(t["name"])
+                if fmt == "txt":
+                    return self.send_bytes(build_txt(t).encode(), "text/plain; charset=utf-8", f"{n}.txt")
+                if fmt == "srt":
+                    return self.send_bytes(build_srt(t["paragraphs"]).encode(), "application/x-subrip", f"{n}.srt")
+                if fmt == "docx":
+                    p = store.export_paths(t)["docx"]
+                    build_docx(t, p)
+                    return self.send_bytes(p.read_bytes(),
+                        "application/vnd.openxmlformats-officedocument.wordprocessingml.document", f"{n}.docx")
+                if fmt == "copy":
+                    return self.send_bytes(build_txt(t).encode(), "text/plain; charset=utf-8")
+            self.send_json({"error": "not found"}, 404)
+
+        def serve_file(self, path: Path):
+            if not path or not path.is_file():
+                return self.send_json({"error": "media missing"}, 404)
+            size = path.stat().st_size
+            ctype = mimetypes.guess_type(str(path))[0] or "application/octet-stream"
+            if path.suffix.lower() == ".mov":
+                ctype = "video/quicktime"
+            start, end = 0, size - 1
+            rng = self.headers.get("Range")
+            if rng:
+                m = re.match(r"bytes=(\d*)-(\d*)", rng)
+                if m:
+                    if m.group(1):
+                        start = int(m.group(1))
+                        if m.group(2):
+                            end = min(int(m.group(2)), size - 1)
+                    elif m.group(2):
+                        start = max(size - int(m.group(2)), 0)
+                self.send_response(HTTPStatus.PARTIAL_CONTENT)
+                self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+            else:
+                self.send_response(200)
+            length = end - start + 1
+            self.send_header("Content-Type", ctype)
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Content-Length", str(length))
+            self.end_headers()
+            try:
+                with open(path, "rb") as f:
+                    f.seek(start)
+                    remaining = length
+                    while remaining > 0:
+                        chunk = f.read(min(1 << 20, remaining))
+                        if not chunk:
+                            break
+                        self.wfile.write(chunk)
+                        remaining -= len(chunk)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+
+        def do_POST(self):
+            if not self.local_only():
+                return
+            u = urlparse(self.path)
+            parts = [unquote(p) for p in u.path.strip("/").split("/") if p]
+            try:
+                if parts == ["api", "upload"]:
+                    return self.upload()
+                if parts == ["api", "pick"]:
+                    if not IS_MAC:
+                        return self.send_json({"error": "Only on macOS"}, 400)
+                    added = []
+                    for p in pick_files_mac():
+                        path = Path(p)
+                        if path.is_file():
+                            added.append(store.add(path, path.name, uploaded=False)["id"])
+                    return self.send_json({"added": added})
+                if len(parts) == 4 and parts[:2] == ["api", "item"] and parts[3] == "save":
+                    t = self.item(parts[2])
+                    if not t:
+                        return
+                    data = self.read_json()
+                    with store.lock:
+                        if "name" in data and data["name"].strip():
+                            t["name"] = data["name"].strip()[:120]
+                        for edit in data.get("paragraphs", []):
+                            i = edit["index"]
+                            if 0 <= i < len(t["paragraphs"]):
+                                p = t["paragraphs"][i]
+                                if "text" in edit:
+                                    new = re.sub(r"\s+", " ", edit["text"]).strip()
+                                    if new != p["text"]:
+                                        p["text"], p["edited"] = new, True
+                                if "speaker" in edit:
+                                    p["speaker"] = edit["speaker"].strip()[:60]
+                        if data.get("renameSpeaker"):
+                            old, new = data["renameSpeaker"]
+                            for p in t["paragraphs"]:
+                                if p.get("speaker") == old:
+                                    p["speaker"] = new
+                        store.save(t)
+                    return self.send_json({"ok": True})
+                if len(parts) == 4 and parts[:2] == ["api", "item"] and parts[3] == "retry":
+                    t = self.item(parts[2])
+                    if t:
+                        if t.get("source_path") and Path(t["source_path"]).exists():
+                            t["status"], t["progress"], t["error"] = "queued", 0, ""
+                            store.queue.put(t["id"])
+                            return self.send_json({"ok": True})
+                        return self.send_json({"error": "Original file is no longer available."}, 400)
+                    return
+                if len(parts) == 4 and parts[:2] == ["api", "item"] and parts[3] == "reveal":
+                    t = self.item(parts[2])
+                    if t:
+                        fmt = self.read_json().get("fmt")
+                        target = store.export_paths(t).get(fmt) if fmt else None
+                        if IS_MAC:
+                            if target and target.exists():
+                                subprocess.Popen(["open", str(target)])
+                            else:
+                                subprocess.Popen(["open", t["_dir"]])
+                        return self.send_json({"ok": True, "path": str(target or t["_dir"])})
+                    return
+                if parts == ["api", "quit"]:
+                    self.send_json({"ok": True})
+                    threading.Thread(target=lambda: (time.sleep(0.3), os._exit(0)), daemon=True).start()
+                    return
+                if parts == ["api", "open-output"]:
+                    if IS_MAC:
+                        subprocess.Popen(["open", str(store.root)])
+                    return self.send_json({"ok": True})
+            except Exception as e:
+                traceback.print_exc()
+                return self.send_json({"error": str(e)}, 500)
+            self.send_json({"error": "not found"}, 404)
+
+        def upload(self):
+            name = unquote(self.headers.get("X-Filename") or "upload.bin")
+            name = Path(name).name
+            if Path(name).suffix.lower() not in MEDIA_EXT:
+                # still accept it, ffmpeg may cope, but warn in the log
+                print(f"Note: unusual file type {name}")
+            length = int(self.headers.get("Content-Length") or 0)
+            incoming = store.root / ".incoming"
+            incoming.mkdir(exist_ok=True)
+            dest = incoming / f"{new_id()}-{safe_name(name)}"
+            with open(dest, "wb") as f:
+                remaining = length
+                while remaining > 0:
+                    chunk = self.rfile.read(min(4 << 20, remaining))
+                    if not chunk:
+                        break
+                    f.write(chunk)
+                    remaining -= len(chunk)
+            t = store.add(dest, name, uploaded=True)
+            self.send_json({"id": t["id"]})
+
+    return H
+
+
+def free_port(preferred: int = 8765) -> int:
+    for port in [preferred] + list(range(preferred + 1, preferred + 50)):
+        with socket.socket() as s:
+            try:
+                s.bind(("127.0.0.1", port))
+                return port
+            except OSError:
+                continue
+    return 0
+
+
+def main():
+    global FFMPEG
+    if IS_MAC and platform.machine() != "arm64" and not FAKE:
+        print("This app needs an Apple Silicon Mac (M1 or newer).")
+        sys.exit(1)
+    FFMPEG = setup_ffmpeg()
+    SUPPORT_DIR.mkdir(parents=True, exist_ok=True)
+    store = Store(OUT_ROOT)
+    engine = Engine()
+    threading.Thread(target=worker, args=(store, engine), daemon=True).start()
+    port = int(os.environ.get("TRANSCRIBER_PORT") or free_port())
+    print(f"Starting at {datetime.now():%Y-%m-%d %H:%M}", flush=True)
+    server = ThreadingHTTPServer(("127.0.0.1", port), make_handler(store))
+    url = f"http://127.0.0.1:{port}/"
+    print(f"\n  Curious Transcriber is running at {url}")
+    print(f"  Transcripts are saved in {OUT_ROOT}\n")
+    if os.environ.get("TRANSCRIBER_NO_BROWSER") != "1":
+        threading.Timer(0.8, lambda: webbrowser.open(url)).start()
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\nBye.")
+
+
+if __name__ == "__main__":
+    main()

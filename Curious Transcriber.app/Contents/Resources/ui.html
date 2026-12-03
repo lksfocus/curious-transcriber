@@ -1,0 +1,364 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Curious Transcriber</title>
+<link rel="icon" href="/mark.svg" type="image/svg+xml">
+<style>
+  :root {
+    --bg: #141416; --panel: #1c1c1f; --panel2: #232327; --line: #2e2e33;
+    --text: #e9e7e3; --muted: #8d8b88; --accent: #f2b544; --accent-ink: #1a1405;
+    --blue: #7fb2ff; --bad: #ff7a6b; --low: #f2b544;
+    --mono: ui-monospace, "SF Mono", Menlo, monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", sans-serif;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text); font: 14px/1.45 var(--sans); }
+  button { font: inherit; color: inherit; cursor: pointer; }
+  .app { display: grid; grid-template-columns: 320px 1fr; height: 100vh; }
+
+  /* sidebar */
+  aside { background: var(--panel); border-right: 1px solid var(--line); display: flex; flex-direction: column; min-height: 0; }
+  .brand { padding: 18px 18px 14px; }
+  .brand img { height: 34px; display: block; }
+  .drop { margin: 0 14px 12px; border: 1.5px dashed #47474e; border-radius: 12px; padding: 20px 14px; text-align: center; transition: .15s; }
+  .drop.over { border-color: var(--accent); background: rgba(242,181,68,.07); }
+  .drop h3 { margin: 0 0 4px; font-size: 14px; font-weight: 600; }
+  .drop p { margin: 0 0 12px; color: var(--muted); font-size: 12px; }
+  .btn { background: var(--panel2); border: 1px solid var(--line); border-radius: 8px; padding: 7px 12px; font-size: 13px; }
+  .btn:hover { border-color: #55555c; }
+  .btn.primary { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); font-weight: 600; }
+  .btn.primary:hover { filter: brightness(1.06); }
+  .drop .tip { margin: 12px 0 0; font-size: 11.5px; color: var(--muted); }
+  .list { overflow-y: auto; flex: 1; padding: 4px 8px 12px; }
+  .item { padding: 10px 10px; border-radius: 9px; cursor: pointer; margin-bottom: 2px; }
+  .item:hover { background: var(--panel2); }
+  .item.sel { background: #2a2a30; }
+  .item .n { font-weight: 550; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .item .s { font-size: 12px; color: var(--muted); display: flex; justify-content: space-between; gap: 8px; margin-top: 2px; }
+  .banner.err { color: var(--bad); }
+  .item .s .err { color: var(--bad); }
+  .bar { height: 3px; background: #333; border-radius: 2px; margin-top: 7px; overflow: hidden; }
+  .bar i { display: block; height: 100%; background: var(--accent); width: 0; transition: width .4s; }
+  .foot { border-top: 1px solid var(--line); padding: 10px 16px; font-size: 12px; color: var(--muted); }
+  .foot { display: flex; justify-content: space-between; gap: 10px; align-items: baseline; }
+  .foot a { color: var(--muted); text-decoration: underline; cursor: pointer; }
+  .foot #quit { text-decoration: none; border: 1px solid var(--line); border-radius: 6px; padding: 2px 8px; flex: none; }
+  .foot #quit:hover { color: var(--text); border-color: #55555c; }
+  .stopped { margin: auto; text-align: center; color: var(--muted); }
+  .stopped img { width: 96px; margin-bottom: 14px; }
+
+  /* main */
+  main { min-width: 0; min-height: 0; display: flex; flex-direction: column; }
+  .empty { margin: auto; text-align: center; color: var(--muted); max-width: 420px; }
+  .empty h2 { color: var(--text); font-weight: 600; margin-bottom: 6px; }
+  .head { padding: 16px 28px 12px; border-bottom: 1px solid var(--line); display: flex; gap: 16px; align-items: flex-start; flex-wrap: wrap; }
+  .head .title { flex: 1; min-width: 260px; }
+  .head input.name { background: transparent; border: 1px solid transparent; color: var(--text); font: 600 20px var(--sans); padding: 2px 6px; margin-left: -7px; border-radius: 6px; width: 100%; }
+  .head input.name:hover { border-color: var(--line); }
+  .head input.name:focus { border-color: var(--accent); outline: none; background: var(--panel); }
+  .meta { color: var(--muted); font-size: 12.5px; margin-top: 2px; }
+  .actions { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+  .saved { font-size: 12px; color: var(--muted); min-width: 60px; text-align: right; }
+  .body { flex: 1; overflow-y: auto; min-height: 0; }
+  .player { position: sticky; top: 0; z-index: 2; background: var(--bg); padding: 14px 28px 10px; border-bottom: 1px solid var(--line); }
+  .player video { max-height: 34vh; max-width: 100%; display: block; border-radius: 8px; background: #000; margin-bottom: 8px; }
+  .player audio, .player video { width: 100%; }
+  .player audio { height: 36px; }
+  .hints { font-size: 11.5px; color: var(--muted); display: flex; gap: 14px; flex-wrap: wrap; margin-top: 6px; }
+  .hints kbd { font: 11px var(--mono); background: var(--panel2); border: 1px solid var(--line); border-radius: 4px; padding: 0 4px; }
+  .hints u { text-decoration: underline wavy var(--low); text-underline-offset: 3px; }
+  .paras { padding: 10px 28px 80px; max-width: 980px; }
+  .p { display: grid; grid-template-columns: 136px 1fr; gap: 14px; padding: 10px 10px; border-radius: 10px; }
+  .p.active { background: #1d1d21; box-shadow: inset 3px 0 0 var(--accent); }
+  .p .left { display: flex; flex-direction: column; gap: 6px; }
+  .tc { font: 12px var(--mono); color: var(--blue); background: none; border: 0; padding: 2px 0; text-align: left; }
+  .tc:hover { text-decoration: underline; }
+  .spk { background: transparent; border: 1px solid transparent; color: var(--text); font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: .3px; padding: 2px 4px; margin-left: -5px; border-radius: 5px; width: 130px; }
+  .spk::placeholder { color: #55555b; font-weight: 500; text-transform: none; letter-spacing: 0; }
+  .spk:hover { border-color: var(--line); }
+  .spk:focus { outline: none; border-color: var(--accent); background: var(--panel); }
+  .txt { font-size: 16px; line-height: 1.65; outline: none; padding: 1px 6px; margin: -1px -6px; border-radius: 6px; white-space: pre-wrap; }
+  .txt:focus { background: var(--panel); box-shadow: 0 0 0 1px #3a3a40; }
+  .txt span.low { text-decoration: underline wavy var(--low); text-underline-offset: 4px; text-decoration-thickness: 1px; }
+  .txt span.now { background: rgba(242,181,68,.28); border-radius: 3px; }
+  .working { padding: 60px 28px; color: var(--muted); }
+  .working .bar { max-width: 420px; height: 5px; }
+  .toast { position: fixed; bottom: 18px; left: 50%; transform: translateX(-50%); background: #2d2d33; border: 1px solid #44444a; padding: 8px 14px; border-radius: 8px; font-size: 13px; opacity: 0; transition: .2s; pointer-events: none; }
+  .toast.on { opacity: 1; }
+  .banner { margin: 0 14px 10px; font-size: 12px; color: var(--accent); }
+</style>
+</head>
+<body>
+<div class="app">
+  <aside>
+    <div class="brand"><img src="/logo.svg" alt="Curious Transcriber"></div>
+    <div class="drop" id="drop">
+      <h3>Drop audio or video here</h3>
+      <p>MP4, MOV, WAV, MP3, M4A, MXF… several at once is fine</p>
+      <button class="btn primary" id="pick">Choose files…</button>
+      <p class="tip" id="pickTip">Tip: <b>Choose files</b> avoids copying big camera files, and lets you watch the video while you review.</p>
+    </div>
+    <div class="banner" id="engine"></div>
+    <div class="list" id="list"></div>
+    <div class="foot"><span>Saved to <a id="outLink"></a></span><a id="quit">Quit</a></div>
+  </aside>
+  <main id="main">
+    <div class="empty"><h2>Nothing open yet</h2><p>Drop a file on the left. Transcripts appear here for review, and a Word document, subtitles (.srt) and plain text are saved automatically.</p></div>
+  </main>
+</div>
+<div class="toast" id="toast"></div>
+<input type="file" id="fileInput" multiple hidden accept="audio/*,video/*,.mxf,.mts,.m2ts,.mkv">
+
+<script>
+const $ = s => document.querySelector(s);
+let state = { items: [] }, selected = null, current = null, uploads = {};
+let canPick = false;
+
+const tc = s => { s = Math.max(0, Math.floor(s)); const h = Math.floor(s/3600), m = Math.floor(s%3600/60), x = s%60; return [h,m,x].map(n=>String(n).padStart(2,'0')).join(':'); };
+const esc = s => String(s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const toast = msg => { const t = $('#toast'); t.textContent = msg; t.classList.add('on'); clearTimeout(toast.t); toast.t = setTimeout(() => t.classList.remove('on'), 1800); };
+const post = (url, body) => fetch(url, { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(body || {}) }).then(r => r.json());
+
+const statusText = it => ({
+  queued: 'Waiting…', preparing: 'Preparing…', loading: 'Loading model…',
+  transcribing: `Transcribing ${Math.round(it.progress)}%`, done: tc(it.duration), error: 'Failed'
+}[it.status] || it.status);
+
+// ---------- list / polling
+async function refresh() {
+  try {
+    state = await fetch('/api/state').then(r => r.json());
+  } catch { if (!stopped) setTimeout(refresh, 2000); return; }
+  canPick = state.canPick;
+  $('#outLink').textContent = state.output.replace(/^\/Users\/[^/]+/, '~');
+  $('#engine').textContent = state.engine !== 'Ready' ? state.engine : (state.fake ? 'TEST MODE: not using the real model' : '');
+  $('#engine').classList.toggle('err', /^Could not/.test(state.engine));
+  renderList();
+  if (selected) {
+    const it = state.items.find(i => i.id === selected);
+    if (it && (!current || current.id !== it.id || current.status !== 'done')) openItem(it.id, true);
+  }
+  const busy = state.items.some(i => i.status !== 'done' && i.status !== 'error') || Object.keys(uploads).length;
+  if (!stopped) setTimeout(refresh, busy || state.engine !== 'Ready' ? 1000 : 4000);
+}
+
+function renderList() {
+  const ups = Object.entries(uploads).map(([k, u]) => `
+    <div class="item"><div class="n">${esc(u.name)}</div>
+    <div class="s"><span>Copying in ${u.pct}%</span></div><div class="bar"><i style="width:${u.pct}%"></i></div></div>`).join('');
+  $('#list').innerHTML = ups + state.items.map(it => `
+    <div class="item ${it.id === selected ? 'sel' : ''}" data-id="${it.id}">
+      <div class="n">${esc(it.name)}</div>
+      <div class="s"><span class="${it.status === 'error' ? 'err' : ''}">${statusText(it)}</span><span>${new Date(it.created).toLocaleDateString(undefined,{day:'numeric',month:'short'})}</span></div>
+      ${it.status !== 'done' && it.status !== 'error' ? `<div class="bar"><i style="width:${it.progress}%"></i></div>` : ''}
+    </div>`).join('');
+  document.querySelectorAll('.item[data-id]').forEach(el => el.onclick = () => openItem(el.dataset.id));
+}
+
+// ---------- adding files
+$('#outLink').onclick = () => post('/api/open-output');
+$('#quit').onclick = async () => {
+  if (Object.keys(pending).length) { clearTimeout(saveTimer); await flush(); }
+  const busy = state.items.some(i => !['done','error'].includes(i.status));
+  if (busy && !confirm('Files are still being transcribed. Quit anyway? They will carry on next time you open the app.')) return;
+  stopped = true;
+  await post('/api/quit').catch(() => {});
+  document.body.innerHTML = `<div class="app" style="display:flex"><div class="stopped"><img src="data:image/svg+xml,${encodeURIComponent(markSvg)}"><h2 style="color:var(--text)">Curious Transcriber has stopped</h2><p>Open the app again whenever you need it. You can close this tab.</p></div></div>`;
+};
+let stopped = false, markSvg = '';
+fetch('/mark.svg').then(r => r.text()).then(t => markSvg = t);
+$('#pick').onclick = async () => {
+  if (!canPick) return $('#fileInput').click();
+  const r = await post('/api/pick');
+  if (r.added && r.added.length) { selected = r.added[0]; current = null; refresh(); }
+};
+$('#fileInput').onchange = e => { [...e.target.files].forEach(upload); e.target.value = ''; };
+const drop = $('#drop');
+['dragenter','dragover'].forEach(ev => document.addEventListener(ev, e => { e.preventDefault(); drop.classList.add('over'); }));
+['dragleave','drop'].forEach(ev => document.addEventListener(ev, e => { e.preventDefault(); if (ev === 'drop' || !e.relatedTarget) drop.classList.remove('over'); }));
+document.addEventListener('drop', e => [...(e.dataTransfer?.files || [])].forEach(upload));
+
+function upload(file) {
+  const key = Math.random().toString(36).slice(2);
+  uploads[key] = { name: file.name, pct: 0 };
+  renderList();
+  const xhr = new XMLHttpRequest();
+  xhr.open('POST', '/api/upload');
+  xhr.setRequestHeader('X-Filename', encodeURIComponent(file.name));
+  xhr.upload.onprogress = e => { if (e.lengthComputable) { uploads[key].pct = Math.round(e.loaded / e.total * 100); renderList(); } };
+  xhr.onload = () => {
+    delete uploads[key];
+    try { const r = JSON.parse(xhr.responseText); if (!selected) { selected = r.id; current = null; } } catch {}
+    refresh();
+  };
+  xhr.onerror = () => { delete uploads[key]; toast('Could not add ' + file.name); renderList(); };
+  xhr.send(file);
+}
+
+// ---------- review pane
+async function openItem(id, quiet) {
+  if (!quiet || selected !== id) { selected = id; renderList(); }
+  const it = await fetch('/api/item/' + id).then(r => r.json());
+  if (quiet && current && current.id === id && current.status === 'done' && it.status === 'done') return;
+  current = it;
+  const main = $('#main');
+  if (it.status !== 'done') {
+    main.innerHTML = it.status === 'error'
+      ? `<div class="working"><h2 style="color:var(--text)">${esc(it.name)}</h2><p style="color:var(--bad)">${esc(it.error)}</p><button class="btn" id="retry">Try again</button></div>`
+      : `<div class="working"><h2 style="color:var(--text)">${esc(it.name)}</h2><p>${statusText(it)}</p><div class="bar"><i style="width:${it.progress}%"></i></div></div>`;
+    const r = $('#retry'); if (r) r.onclick = async () => { const x = await post(`/api/item/${id}/retry`); if (x.error) toast(x.error); refresh(); };
+    return;
+  }
+  const speed = it.elapsed ? ` · transcribed in ${it.elapsed < 60 ? Math.round(it.elapsed) + 's' : tc(it.elapsed)}` : '';
+  main.innerHTML = `
+    <div class="head">
+      <div class="title">
+        <input class="name" id="name" value="${esc(it.name)}" spellcheck="false">
+        <div class="meta">${esc(it.source_name)} · ${tc(it.duration)}${speed}</div>
+      </div>
+      <div class="actions">
+        <span class="saved" id="saved"></span>
+        <button class="btn primary" data-open="docx">Open in Word</button>
+        <button class="btn" id="copy">Copy text</button>
+        <button class="btn" data-dl="srt">Subtitles .srt</button>
+        <button class="btn" data-dl="txt">.txt</button>
+        <button class="btn" data-open="">Show folder</button>
+      </div>
+    </div>
+    <div class="body" id="body">
+      <div class="player">
+        ${it.media_kind === 'video' ? `<video id="media" src="/media/${id}" controls preload="metadata"></video>` : `<audio id="media" src="/media/${id}" controls preload="metadata"></audio>`}
+        <div class="hints">
+          <span><kbd>Esc</kbd> play / pause</span><span><kbd>⌘</kbd>+click a word to jump to it</span>
+          <span><kbd>⌥</kbd><kbd>←</kbd>/<kbd>→</kbd> back / forward 3s</span>
+          <span><u>wavy underline</u> = Parakeet was unsure, worth a listen</span><span>Edits save automatically</span>
+        </div>
+      </div>
+      <div class="paras" id="paras"></div>
+      <datalist id="speakers"></datalist>
+    </div>`;
+  renderParas();
+  wireReview();
+}
+
+function wordsHtml(p) {
+  if (p.edited || !p.words || !p.words.length) return esc(p.text);
+  return p.words.map(w => `<span data-s="${w[1]}" data-e="${w[2]}"${w[3] < 0.6 ? ' class="low"' : ''}>${esc(w[0])}</span>`).join(' ');
+}
+
+function renderParas() {
+  $('#paras').innerHTML = current.paragraphs.map((p, i) => `
+    <div class="p" data-i="${i}" data-s="${p.start}" data-e="${p.end}">
+      <div class="left">
+        <button class="tc" data-seek="${p.start}">${tc(p.start)}</button>
+        <input class="spk" list="speakers" placeholder="Speaker" value="${esc(p.speaker || '')}" spellcheck="false">
+      </div>
+      <div class="txt" contenteditable="true" spellcheck="true">${wordsHtml(p)}</div>
+    </div>`).join('');
+  updateSpeakers();
+}
+
+function updateSpeakers() {
+  const names = [...new Set(current.paragraphs.map(p => (p.speaker || '').trim()).filter(Boolean))];
+  $('#speakers').innerHTML = names.map(n => `<option value="${esc(n)}">`).join('');
+}
+
+let pending = {}, saveTimer;
+function queueSave(i, patch) {
+  pending[i] = Object.assign(pending[i] || { index: i }, patch);
+  $('#saved').textContent = 'Saving…';
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(flush, 700);
+}
+async function flush(extra) {
+  const paragraphs = Object.values(pending); pending = {};
+  const body = Object.assign({ paragraphs }, extra || {});
+  const id = current.id;
+  const r = await post(`/api/item/${id}/save`, body);
+  if (current && current.id === id) $('#saved').textContent = r.ok ? 'Saved' : 'Not saved!';
+  if (body.name) refresh();
+}
+
+function wireReview() {
+  const media = $('#media'), body = $('#body');
+  $('#name').onchange = e => flush({ name: e.target.value });
+  document.querySelectorAll('[data-dl]').forEach(b => b.onclick = () => { location.href = `/export/${current.id}/${b.dataset.dl}`; });
+  document.querySelectorAll('[data-open]').forEach(b => b.onclick = async () => {
+    if (Object.keys(pending).length) { clearTimeout(saveTimer); await flush(); }
+    if (!canPick && b.dataset.open === 'docx') { location.href = `/export/${current.id}/docx`; return; }
+    post(`/api/item/${current.id}/reveal`, { fmt: b.dataset.open });
+  });
+  $('#copy').onclick = async () => {
+    if (Object.keys(pending).length) { clearTimeout(saveTimer); await flush(); }
+    const txt = await fetch(`/export/${current.id}/copy`).then(r => r.text());
+    await navigator.clipboard.writeText(txt); toast('Transcript copied, with timecodes');
+  };
+
+  const paras = $('#paras');
+  paras.addEventListener('click', e => {
+    const seek = e.target.closest('[data-seek]');
+    if (seek) { media.currentTime = +seek.dataset.seek; media.play(); return; }
+    const w = e.target.closest('span[data-s]');
+    if (w && (e.metaKey || e.ctrlKey)) { e.preventDefault(); media.currentTime = +w.dataset.s; media.play(); }
+  });
+  paras.addEventListener('input', e => {
+    const row = e.target.closest('.p'); if (!row) return;
+    const i = +row.dataset.i;
+    if (e.target.classList.contains('txt')) {
+      current.paragraphs[i].text = e.target.innerText; current.paragraphs[i].edited = true;
+      queueSave(i, { text: e.target.innerText });
+    } else if (e.target.classList.contains('spk')) {
+      current.paragraphs[i].speaker = e.target.value;
+      queueSave(i, { speaker: e.target.value });
+    }
+  });
+  paras.addEventListener('change', e => { if (e.target.classList.contains('spk')) updateSpeakers(); });
+  paras.addEventListener('keydown', e => {
+    if (e.target.classList.contains('txt') && e.key === 'Enter') e.preventDefault(); // keep paragraphs in step with timecodes
+    if (e.target.classList.contains('spk') && e.key === 'Enter') {
+      e.preventDefault(); const next = e.target.closest('.p').nextElementSibling; if (next) next.querySelector('.spk').focus();
+    }
+  });
+  paras.addEventListener('paste', e => {
+    if (!e.target.closest('.txt')) return;
+    e.preventDefault(); document.execCommand('insertText', false, e.clipboardData.getData('text/plain').replace(/\s+/g, ' '));
+  });
+
+  // follow playback
+  let lastRow = null, lastWord = null;
+  media.addEventListener('timeupdate', () => {
+    const t = media.currentTime;
+    const rows = paras.children;
+    let row = null;
+    for (const r of rows) { if (+r.dataset.s <= t + 0.05) row = r; else break; }
+    if (row !== lastRow) {
+      lastRow && lastRow.classList.remove('active');
+      row && row.classList.add('active');
+      lastRow = row;
+      if (row && !media.paused && !row.contains(document.activeElement)) {
+        const top = row.getBoundingClientRect().top, ph = $('.player').getBoundingClientRect().bottom;
+        if (top < ph || top > window.innerHeight - 120) body.scrollTo({ top: row.offsetTop - $('.player').offsetHeight - 20, behavior: 'smooth' });
+      }
+    }
+    let word = null;
+    if (row && !row.contains(document.activeElement)) {
+      for (const w of row.querySelectorAll('span[data-s]')) { if (+w.dataset.s <= t) word = w; else break; }
+      if (word && t > +word.dataset.e + 0.6) word = null;
+    }
+    if (word !== lastWord) { lastWord && lastWord.classList.remove('now'); word && word.classList.add('now'); lastWord = word; }
+  });
+}
+
+document.addEventListener('keydown', e => {
+  const media = $('#media'); if (!media) return;
+  if (e.key === 'Escape') { e.preventDefault(); media.paused ? media.play() : media.pause(); }
+  if (e.altKey && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) { e.preventDefault(); media.currentTime += e.key === 'ArrowLeft' ? -3 : 3; }
+});
+window.addEventListener('beforeunload', () => { if (Object.keys(pending).length) { clearTimeout(saveTimer); flush(); } });
+
+refresh();
+</script>
+</body>
+</html>
