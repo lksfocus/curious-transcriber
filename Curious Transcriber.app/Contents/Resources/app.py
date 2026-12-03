@@ -1,12 +1,15 @@
 # /// script
-# requires-python = ">=3.10,<3.14"
+# requires-python = "==3.12.*"
 # dependencies = [
-#   "parakeet-mlx>=0.8",
-#   "python-docx>=1.1",
-#   "imageio-ffmpeg>=0.5",
-#   "reportlab>=4.0",
+#   "parakeet-mlx==0.8.0",
+#   "mlx==0.32.5",
+#   "python-docx==1.2.0",
+#   "imageio-ffmpeg==0.8.2",
+#   "reportlab==5.1.3",
 # ]
 # ///
+# Exact pins (plus app.py.lock for everything underneath) so a new release upstream can't
+# break the app on a later launch. MLX needs macOS 14 or newer.
 """
 Curious Transcriber: local, private transcription for Apple Silicon Macs.
 Speech recognition by NVIDIA Parakeet (TDT 0.6B v3) running on MLX.

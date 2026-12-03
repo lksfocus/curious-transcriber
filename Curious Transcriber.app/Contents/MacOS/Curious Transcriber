@@ -94,6 +94,11 @@ if [ "$(uname -m)" != "arm64" ]; then
   fail "Curious Transcriber needs an Apple Silicon Mac (M1 or newer)."
 fi
 
+MACOS="$(sw_vers -productVersion 2>/dev/null)"
+if [ -n "$MACOS" ] && [ "${MACOS%%.*}" -lt 14 ] 2>/dev/null; then
+  fail "Curious Transcriber needs macOS 14 (Sonoma) or newer. This Mac has macOS $MACOS."
+fi
+
 { echo; echo "=== $(date) ==="; } >>"$LOG"
 
 if ! command -v uv >/dev/null 2>&1; then
@@ -117,7 +122,8 @@ if [ ! -f "$SUPPORT/ready" ]; then
 fi
 
 cd "$RES" || fail "The app's files are missing. Try downloading it again."
-nohup uv run --quiet --python 3.12 app.py >>"$LOG" 2>&1 &
+# --locked: use exactly the versions in app.py.lock (and never rewrite it; the app may be read-only).
+nohup uv run --quiet --locked --python 3.12 app.py >>"$LOG" 2>&1 &
 SERVER=$!
 
 # Wait for the server (first run installs Python + libraries, which can take a few minutes).
