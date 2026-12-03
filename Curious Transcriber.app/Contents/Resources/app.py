@@ -101,38 +101,143 @@ def media_duration(path: Path) -> float:
     return int(h) * 3600 + int(mi) * 60 + float(s)
 
 
-def has_video(path: Path) -> bool:
-    p = subprocess.run([FFMPEG, "-hide_banner", "-i", str(path)], capture_output=True, text=True)
-    return bool(re.search(r"Stream #.*Video:(?!.*attached pic)", p.stderr))
+class UserError(Exception):
+    """A problem explained in one plain sentence for the user (details go to the log)."""
 
 
-def make_audio_proxy(src: Path, dst: Path) -> None:
-    subprocess.run([FFMPEG, "-nostdin", "-y", "-loglevel", "error", "-i", str(src), "-vn",
-                    "-ac", "1", "-c:a", "aac", "-b:a", "96k", str(dst)], check=True)
+MSG_MISSING = ("The original file couldn't be found. If it's on an external drive, reconnect it, "
+               "then click Try again.")
+MSG_PERMISSION = ("macOS didn't let Curious Transcriber read this file. Check System Settings → "
+                  "Privacy & Security → Files and Folders, then click Try again.")
+MSG_DISK = "Your Mac is out of disk space. Free up some space, then click Try again."
+MSG_NOT_MEDIA = "This doesn't look like an audio or video file Curious Transcriber can read."
+MSG_NO_AUDIO = "This file has no audio track, so there's nothing to transcribe."
+MSG_GENERIC = ("Something went wrong transcribing this file. Click Try again. If it keeps happening, "
+               "the details are in ~/Library/Logs/Curious Transcriber.log.")
+
+
+def friendly_error(e: BaseException) -> str:
+    """One plain sentence for the user. The full exception is printed to the log separately."""
+    if isinstance(e, UserError):
+        return str(e)
+    if isinstance(e, OSError):
+        if e.errno == 28:
+            return MSG_DISK
+        if isinstance(e, PermissionError):
+            return MSG_PERMISSION
+        if isinstance(e, FileNotFoundError):
+            return MSG_MISSING
+    text = str(e)
+    if "No space left on device" in text:
+        return MSG_DISK
+    if "Operation not permitted" in text or "Permission denied" in text:
+        return MSG_PERMISSION
+    if "No such file or directory" in text:
+        return MSG_MISSING
+    if "Invalid data found when processing input" in text or "does not contain any stream" in text:
+        return MSG_NOT_MEDIA
+    return MSG_GENERIC
+
+
+def run_ffmpeg(args: list[str]) -> None:
+    p = subprocess.run([FFMPEG, "-nostdin", "-y", "-loglevel", "error", *args],
+                       capture_output=True, text=True, errors="replace")
+    if p.returncode != 0:
+        raise RuntimeError(f"ffmpeg failed ({p.returncode}): {p.stderr.strip()[-2000:]}")
+
+
+def probe(path: Path) -> dict:
+    """Duration and streams, read from ffmpeg's banner. Raises UserError for files we can't use."""
+    if not path.exists():
+        raise UserError(MSG_MISSING)
+    try:
+        with open(path, "rb") as f:
+            f.read(1)
+    except OSError as e:
+        raise UserError(friendly_error(e)) from e
+    p = subprocess.run([FFMPEG, "-hide_banner", "-nostdin", "-i", str(path)],
+                       capture_output=True, text=True, errors="replace")
+    streams = re.findall(r"Stream #\d+:\d+[^:\n]*: (Audio|Video): ([^\n]*)", p.stderr)
+    if not streams:
+        print(f"ffmpeg can't read {path}:\n{p.stderr[-2000:]}")
+        raise UserError(friendly_error(RuntimeError(p.stderr)) if "Permission" in p.stderr
+                        or "not permitted" in p.stderr else MSG_NOT_MEDIA)
+    audio = sum(1 for kind, _ in streams if kind == "Audio")
+    if audio == 0:
+        raise UserError(MSG_NO_AUDIO)
+    m = re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", p.stderr)
+    duration = int(m[1]) * 3600 + int(m[2]) * 60 + float(m[3]) if m else 0.0
+    video = any(kind == "Video" and "attached pic" not in rest for kind, rest in streams)
+    return {"duration": duration, "audio_streams": audio, "has_video": video}
+
+
+def audio_input_args(src: Path, audio_streams: int) -> list[str]:
+    """ffmpeg input + mapping that takes every audio stream, mixed (not averaged) to one."""
+    if audio_streams <= 1:
+        return ["-i", str(src), "-vn"]
+    labels = "".join(f"[0:a:{i}]" for i in range(audio_streams))
+    return ["-i", str(src), "-filter_complex",
+            f"{labels}amix=inputs={audio_streams}:duration=longest:normalize=0[mix]", "-map", "[mix]"]
+
+
+def mix_audio(src: Path, dst: Path, audio_streams: int) -> None:
+    """All audio streams mixed to one 16 kHz mono WAV, for files with several tracks (camera files
+    often have a silent or scratch track first). Parakeet would otherwise hear only stream 1."""
+    run_ffmpeg([*audio_input_args(src, audio_streams), "-ac", "1", "-ar", "16000",
+                "-c:a", "pcm_s16le", str(dst)])
+
+
+def make_audio_proxy(src: Path, dst: Path, audio_streams: int = 1) -> None:
+    run_ffmpeg([*audio_input_args(src, audio_streams), "-ac", "1", "-c:a", "aac", "-b:a", "96k", str(dst)])
 
 
 # --------------------------------------------------------------------------- engine
+
+CHUNK_SECONDS, OVERLAP_SECONDS = 120.0, 15.0
+
 
 class Engine:
     def __init__(self):
         self.model = None
 
+    def ready(self) -> bool:
+        return FAKE or self.model is not None
+
     def load(self, status_cb):
-        if self.model is not None or FAKE:
+        if self.ready():
             return
         first = not (SUPPORT_DIR / "ready").exists()
         status_cb("First start: downloading the speech model (about 2.5 GB). This only happens once…"
                   if first else "Loading the speech model…")
-        from parakeet_mlx import from_pretrained
-        self.model = from_pretrained(MODEL_ID)
+        try:
+            from parakeet_mlx import from_pretrained
+            self.model = from_pretrained(MODEL_ID)
+        except Exception as e:
+            traceback.print_exc()
+            if first:
+                raise UserError("The speech model couldn't be downloaded. Check you're online, "
+                                "then click Try again.") from e
+            raise UserError("The speech model couldn't be loaded. Quit Curious Transcriber and open it "
+                            "again. If that doesn't help, the details are in the log.") from e
 
     def transcribe(self, path: Path, progress_cb) -> list[dict]:
         """Returns a list of sentences: {start, end, text, words:[[word, start, end, conf], ...]}"""
         if FAKE:
             return fake_transcribe(path, progress_cb)
+        # parakeet-mlx calls back with the END of the chunk it is about to process, so that
+        # would read 100% during the last chunk. Count calls to get each chunk's start instead
+        # (it steps through the audio by chunk - overlap samples).
+        sr = self.model.preprocessor_config.sample_rate
+        step = int(CHUNK_SECONDS * sr) - int(OVERLAP_SECONDS * sr)
+        calls = [0]
+
+        def on_chunk(end, total):
+            progress_cb(min(calls[0] * step, total) / max(total, 1))
+            calls[0] += 1
+
         result = self.model.transcribe(
-            str(path), chunk_duration=120.0, overlap_duration=15.0,
-            chunk_callback=lambda cur, total: progress_cb(cur / max(total, 1)),
+            str(path), chunk_duration=CHUNK_SECONDS, overlap_duration=OVERLAP_SECONDS,
+            chunk_callback=on_chunk,
         )
         sentences = []
         for s in result.sentences:
@@ -456,6 +561,7 @@ class Store:
         self.lock = threading.RLock()
         self.queue: "queue.Queue[str]" = queue.Queue()
         self.engine_status = "Ready"
+        self.engine_error = False
         self.engine_loading = True     # cleared by the worker once the model is loaded (or failed)
         self.last_poll = time.time()   # last time a page asked for /api/state
         self.uploads = 0               # uploads in progress
@@ -574,9 +680,9 @@ def worker(store: Store, engine: Engine) -> None:
         (SUPPORT_DIR / "ready").touch()
     except Exception as e:
         traceback.print_exc()
-        store.engine_status = f"Could not load the speech model: {e}"[:300]
+        store.engine_status, store.engine_error = friendly_error(e), True
     else:
-        store.engine_status = "Ready"
+        store.engine_status, store.engine_error = "Ready", False
     finally:
         store.engine_loading = False
     awake = KeepAwake()
@@ -588,23 +694,36 @@ def worker(store: Store, engine: Engine) -> None:
         if not t or t["status"] == "done":
             continue
         awake.hold()
+        mixed = None
         try:
             src = Path(t["source_path"])
-            t["status"], t["progress"], t["error"] = "preparing", 0, ""
+            t["progress"], t["error"] = 0, ""
+            if not engine.ready():
+                t["status"] = "loading"
+                engine.load(engine_msg)
+                store.engine_status, store.engine_error = "Ready", False
 
-            t["status"] = "loading"
-            engine.load(engine_msg)
-            store.engine_status = "Ready"
-            t["duration"] = round(media_duration(src), 2)
+            t["status"] = "preparing"
+            info = probe(src)
+            t["duration"] = round(info["duration"], 2)
+            audio_in = src
+            if info["audio_streams"] > 1:
+                work = SUPPORT_DIR / "work"
+                work.mkdir(parents=True, exist_ok=True)
+                mixed = work / f"{t['id']}.wav"
+                mix_audio(src, mixed, info["audio_streams"])
+                audio_in = mixed
 
-            # Review media: original file if the browser can play it, else a small audio proxy.
+            # Review media: the original if the browser can likely play it (the page falls back
+            # to an audio proxy if it can't), else a small audio proxy. With several audio
+            # streams a browser would play only the first, so use the mixed proxy.
             d = Path(t["_dir"])
-            if not t["uploaded"] and src.suffix.lower() in PLAYABLE:
+            if not t["uploaded"] and src.suffix.lower() in PLAYABLE and info["audio_streams"] == 1:
                 t["media_path"] = str(src)
-                t["media_kind"] = "video" if has_video(src) else "audio"
+                t["media_kind"] = "video" if info["has_video"] else "audio"
             else:
                 proxy = d / "review-audio.m4a"
-                make_audio_proxy(src, proxy)
+                make_audio_proxy(audio_in, proxy)
                 t["media_path"], t["media_kind"] = str(proxy), "audio"
 
             t["status"] = "transcribing"
@@ -613,7 +732,7 @@ def worker(store: Store, engine: Engine) -> None:
             def progress_cb(frac):
                 t["progress"] = round(min(max(frac, 0), 1) * 100, 1)
 
-            sentences = engine.transcribe(src, progress_cb)
+            sentences = engine.transcribe(audio_in, progress_cb)
             t["paragraphs"] = group_paragraphs(sentences)
             t["elapsed"] = round(time.time() - started, 1)
             t["status"], t["progress"] = "done", 100
@@ -627,10 +746,18 @@ def worker(store: Store, engine: Engine) -> None:
                 store.save(t, exports=False)
             print(f"✓ {t['name']}: {tc(t['duration'])} transcribed in {t['elapsed']}s")
         except Exception as e:
+            print(f"✗ {t['name']}: {e!r}")
             traceback.print_exc()
-            t["status"], t["error"] = "error", str(e)[:500]
-            store.engine_status = "Ready"
-            store.save(t, exports=False)
+            t["status"], t["error"] = "error", friendly_error(e)
+            if engine.ready():
+                store.engine_status, store.engine_error = "Ready", False
+            try:
+                store.save(t, exports=False)
+            except OSError:
+                traceback.print_exc()
+        finally:
+            if mixed is not None:
+                mixed.unlink(missing_ok=True)
 
 
 # --------------------------------------------------------------------------- http
@@ -724,7 +851,8 @@ def make_handler(store: Store):
                     items = sorted(store.items.values(), key=lambda t: t["created"], reverse=True)
                     return self.send_json({
                         "items": [store.summary(t) for t in items],
-                        "engine": store.engine_status, "output": str(store.root),
+                        "engine": store.engine_status, "engineError": store.engine_error,
+                        "output": str(store.root),
                         "fake": FAKE, "canPick": IS_MAC, "model": MODEL_ID,
                     })
             if len(parts) == 3 and parts[:2] == ["api", "item"]:

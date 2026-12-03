@@ -141,7 +141,7 @@ async function refresh() {
   canPick = state.canPick;
   $('#outLink').textContent = state.output.replace(/^\/Users\/[^/]+/, '~');
   $('#engine').textContent = state.engine !== 'Ready' ? state.engine : (state.fake ? 'TEST MODE: not using the real model' : '');
-  $('#engine').classList.toggle('err', /^Could not/.test(state.engine));
+  $('#engine').classList.toggle('err', !!state.engineError);
   renderList();
   if (selected) {
     const it = state.items.find(i => i.id === selected);
