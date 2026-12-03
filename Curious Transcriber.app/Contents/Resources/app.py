@@ -170,13 +170,19 @@ def fake_transcribe(path: Path, progress_cb) -> list[dict]:
     TRANSCRIBER_FAKE_CRASH=<text> kills the process part-way through any file whose path
     contains <text> (for testing crash recovery)."""
     crash = os.environ.get("TRANSCRIBER_FAKE_CRASH")
+    import numpy as np
     try:
-        import numpy as np
         from parakeet_mlx.audio import load_audio
-        audio = np.array(load_audio(Path(path), 16000))
-        silent = audio.size == 0 or float(np.abs(audio).max()) < 1e-3
-    except ImportError:
-        silent = False
+    except Exception:   # MLX can't load on Linux test machines: same ffmpeg call as parakeet-mlx 0.8.0
+        def load_audio(filename, sr):
+            cmd = [FFMPEG, "-nostdin", "-i", str(filename), "-threads", "0", "-f", "s16le",
+                   "-ac", "1", "-acodec", "pcm_s16le", "-ar", str(sr), "-"]
+            p = subprocess.run(cmd, capture_output=True)
+            if p.returncode != 0:
+                raise RuntimeError(f"Failed to load audio: {p.stderr.decode(errors='replace')}")
+            return np.frombuffer(p.stdout, np.int16).astype(np.float32) / 32768.0
+    audio = np.array(load_audio(Path(path), 16000))
+    silent = audio.size == 0 or float(np.abs(audio).max()) < 1e-3
     if silent:
         progress_cb(1.0)
         return []
