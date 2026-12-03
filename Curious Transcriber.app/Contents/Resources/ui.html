@@ -292,8 +292,14 @@ function wireReview() {
   });
   $('#copy').onclick = async () => {
     if (Object.keys(pending).length) { clearTimeout(saveTimer); await flush(); }
-    const txt = await fetch(`/export/${current.id}/copy`).then(r => r.text());
-    await navigator.clipboard.writeText(txt); toast('Transcript copied, with timecodes');
+    const url = `/export/${current.id}/copy`;
+    try {
+      // Safari only allows clipboard writes started straight from the click, so hand it a promise.
+      await navigator.clipboard.write([new ClipboardItem({ 'text/plain': fetch(url).then(r => r.blob()) })]);
+    } catch {
+      await navigator.clipboard.writeText(await fetch(url).then(r => r.text()));
+    }
+    toast('Transcript copied, with timecodes');
   };
 
   const paras = $('#paras');

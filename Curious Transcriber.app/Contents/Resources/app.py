@@ -715,6 +715,24 @@ def make_handler(store: Store):
     return H
 
 
+APP_BROWSERS = ["Google Chrome", "Microsoft Edge", "Brave Browser", "Arc", "Chromium", "Vivaldi"]
+
+
+def open_window(url: str) -> None:
+    """Open the page in its own app-style window if a Chromium browser is installed, else the default browser."""
+    if IS_MAC and os.environ.get("TRANSCRIBER_BROWSER") != "default":
+        for name in APP_BROWSERS:
+            for base in ("/Applications", str(Path.home() / "Applications")):
+                if Path(base, f"{name}.app").exists():
+                    if name == "Arc":  # Arc has no app mode
+                        subprocess.Popen(["open", "-a", name, url])
+                    else:
+                        subprocess.Popen(["open", "-na", name, "--args", f"--app={url}",
+                                          "--window-size=1440,900"])
+                    return
+    webbrowser.open(url)
+
+
 def free_port(preferred: int = 8765) -> int:
     for port in [preferred] + list(range(preferred + 1, preferred + 50)):
         with socket.socket() as s:
@@ -743,7 +761,7 @@ def main():
     print(f"\n  Curious Transcriber is running at {url}")
     print(f"  Transcripts are saved in {OUT_ROOT}\n")
     if os.environ.get("TRANSCRIBER_NO_BROWSER") != "1":
-        threading.Timer(0.8, lambda: webbrowser.open(url)).start()
+        threading.Timer(0.8, lambda: open_window(url)).start()
     try:
         server.serve_forever()
     except KeyboardInterrupt:
