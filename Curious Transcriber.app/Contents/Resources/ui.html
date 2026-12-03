@@ -105,7 +105,7 @@
     <div class="foot"><span>Saved to <a id="outLink"></a></span><a id="quit">Quit</a></div>
   </aside>
   <main id="main">
-    <div class="empty"><h2>Nothing open yet</h2><p>Drop a file on the left. Transcripts appear here for review, and a Word document, subtitles (.srt) and plain text are saved automatically.</p></div>
+    <div class="empty"><h2>Nothing open yet</h2><p>Drop a file on the left. Transcripts appear here for review, and a Word document, PDF, subtitles (.srt) and plain text are saved automatically.</p></div>
   </main>
 </div>
 <div class="toast" id="toast"></div>
@@ -221,6 +221,7 @@ async function openItem(id, quiet) {
       <div class="actions">
         <span class="saved" id="saved"></span>
         <button class="btn primary" data-open="docx">Open in Word</button>
+        <button class="btn" data-open="pdf">PDF</button>
         <button class="btn" id="copy">Copy text</button>
         <button class="btn" data-dl="srt">Subtitles .srt</button>
         <button class="btn" data-dl="txt">.txt</button>
@@ -287,7 +288,7 @@ function wireReview() {
   document.querySelectorAll('[data-dl]').forEach(b => b.onclick = () => { location.href = `/export/${current.id}/${b.dataset.dl}`; });
   document.querySelectorAll('[data-open]').forEach(b => b.onclick = async () => {
     if (Object.keys(pending).length) { clearTimeout(saveTimer); await flush(); }
-    if (!canPick && b.dataset.open === 'docx') { location.href = `/export/${current.id}/docx`; return; }
+    if (!canPick && b.dataset.open) { location.href = `/export/${current.id}/${b.dataset.open}`; return; }
     post(`/api/item/${current.id}/reveal`, { fmt: b.dataset.open });
   });
   $('#copy').onclick = async () => {

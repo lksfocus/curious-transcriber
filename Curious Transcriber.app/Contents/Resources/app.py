@@ -4,6 +4,7 @@
 #   "parakeet-mlx>=0.8",
 #   "python-docx>=1.1",
 #   "imageio-ffmpeg>=0.5",
+#   "reportlab>=4.0",
 # ]
 # ///
 """
@@ -310,6 +311,87 @@ def build_docx(t: dict, dest: Path) -> None:
     doc.save(str(dest))
 
 
+PDF_FONTS = [  # (regular, bold): Mac first, then common Linux fonts for testing
+    ("/System/Library/Fonts/Supplemental/Arial.ttf", "/System/Library/Fonts/Supplemental/Arial Bold.ttf"),
+    ("/Library/Fonts/Arial.ttf", "/Library/Fonts/Arial Bold.ttf"),
+    ("/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+     "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf"),
+    ("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"),
+]
+
+
+def pdf_fonts() -> tuple[str, str]:
+    from reportlab.pdfbase import pdfmetrics
+    from reportlab.pdfbase.ttfonts import TTFont as RLTTFont
+    if "CT-Regular" in pdfmetrics.getRegisteredFontNames():
+        return "CT-Regular", "CT-Bold"
+    for reg, bold in PDF_FONTS:
+        if Path(reg).exists() and Path(bold).exists():
+            try:
+                pdfmetrics.registerFont(RLTTFont("CT-Regular", reg))
+                pdfmetrics.registerFont(RLTTFont("CT-Bold", bold))
+                return "CT-Regular", "CT-Bold"
+            except Exception:
+                continue
+    return "Helvetica", "Helvetica-Bold"   # built in; covers Western European accents only
+
+
+def build_pdf(t: dict, dest: Path) -> None:
+    from xml.sax.saxutils import escape as x
+    from reportlab.lib import colors
+    from reportlab.lib.pagesizes import A4
+    from reportlab.lib.styles import ParagraphStyle
+    from reportlab.lib.units import mm
+    from reportlab.platypus import Image, Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
+
+    reg, bold = pdf_fonts()
+    ink, muted, blue = colors.HexColor("#1A1612"), colors.HexColor("#77736E"), colors.HexColor("#2B6CB0")
+    title_st = ParagraphStyle("t", fontName=bold, fontSize=18, leading=23, textColor=ink, spaceAfter=3)
+    meta_st = ParagraphStyle("m", fontName=reg, fontSize=8.5, leading=12, textColor=muted)
+    tc_st = ParagraphStyle("c", fontName=bold, fontSize=8.5, leading=16, textColor=blue)
+    spk_st = ParagraphStyle("s", fontName=bold, fontSize=7.5, leading=10, textColor=ink)
+    body_st = ParagraphStyle("b", fontName=reg, fontSize=10.5, leading=16, textColor=ink)
+
+    def footer(canvas, doc):
+        canvas.saveState()
+        canvas.setFont(reg, 7.5)
+        canvas.setFillColor(muted)
+        canvas.drawString(20 * mm, 12 * mm, t["name"][:90])
+        canvas.drawRightString(A4[0] - 20 * mm, 12 * mm, f"Page {doc.page}")
+        canvas.restoreState()
+
+    story = []
+    logo = APP_DIR / "logo-print.png"
+    if logo.exists():
+        img = Image(str(logo), width=44 * mm, height=44 * mm * 120 / 649)
+        img.hAlign = "LEFT"
+        story += [img, Spacer(1, 7 * mm)]
+    story.append(Paragraph(x(t["name"]), title_st))
+    story.append(Paragraph(x(f"Source: {t['source_name']}   ·   Duration: {tc(t.get('duration', 0))}   ·   "
+                             f"Transcribed {t['created'][:10]}"), meta_st))
+    story.append(Spacer(1, 6 * mm))
+
+    rows = []
+    for p in t["paragraphs"]:
+        left = [Paragraph(tc(p["start"]), tc_st)]
+        if p.get("speaker", "").strip():
+            left.append(Paragraph(x(p["speaker"].strip().upper()), spk_st))
+        rows.append([left, Paragraph(x(p["text"].strip()), body_st)])
+    if rows:
+        table = Table(rows, colWidths=[27 * mm, A4[0] - 40 * mm - 27 * mm])
+        table.setStyle(TableStyle([
+            ("VALIGN", (0, 0), (-1, -1), "TOP"),
+            ("LEFTPADDING", (0, 0), (-1, -1), 0), ("RIGHTPADDING", (0, 0), (0, -1), 6),
+            ("TOPPADDING", (0, 0), (-1, -1), 0), ("BOTTOMPADDING", (0, 0), (-1, -1), 9),
+        ]))
+        story.append(table)
+
+    doc = SimpleDocTemplate(str(dest), pagesize=A4, leftMargin=20 * mm, rightMargin=20 * mm,
+                            topMargin=18 * mm, bottomMargin=20 * mm, title=t["name"],
+                            author="Curious Transcriber")
+    doc.build(story, onFirstPage=footer, onLaterPages=footer)
+
+
 # --------------------------------------------------------------------------- store
 
 def new_id() -> str:
@@ -381,11 +463,15 @@ class Store:
 
     def export_paths(self, t: dict) -> dict[str, Path]:
         d, n = Path(t["_dir"]), safe_name(t["name"])
-        return {"docx": d / f"{n}.docx", "srt": d / f"{n}.srt", "txt": d / f"{n}.txt"}
+        return {"docx": d / f"{n}.docx", "pdf": d / f"{n}.pdf", "srt": d / f"{n}.srt", "txt": d / f"{n}.txt"}
 
     def write_exports(self, t: dict) -> None:
         paths = self.export_paths(t)
         build_docx(t, paths["docx"])
+        try:
+            build_pdf(t, paths["pdf"])
+        except Exception:
+            traceback.print_exc()
         paths["srt"].write_text(build_srt(t["paragraphs"]), encoding="utf-8")
         paths["txt"].write_text(build_txt(t), encoding="utf-8")
 
@@ -571,6 +657,10 @@ def make_handler(store: Store):
                     build_docx(t, p)
                     return self.send_bytes(p.read_bytes(),
                         "application/vnd.openxmlformats-officedocument.wordprocessingml.document", f"{n}.docx")
+                if fmt == "pdf":
+                    p = store.export_paths(t)["pdf"]
+                    build_pdf(t, p)
+                    return self.send_bytes(p.read_bytes(), "application/pdf", f"{n}.pdf")
                 if fmt == "copy":
                     return self.send_bytes(build_txt(t).encode(), "text/plain; charset=utf-8")
             self.send_json({"error": "not found"}, 404)

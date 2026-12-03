@@ -1,7 +1,7 @@
 # Curious Transcriber
 
 Fast, private transcription for Apple Silicon Macs (M1 or newer).
-Drop in audio or video, get a timecoded transcript to review, then export it to Word, subtitles (.srt) or plain text.
+Drop in audio or video, get a timecoded transcript to review, then export it to Word, PDF, subtitles (.srt) or plain text.
 Speech recognition is NVIDIA's Parakeet model, running on the Mac's own GPU. Nothing is uploaded.
 
 ## Install (once per Mac)
@@ -23,10 +23,10 @@ Speech recognition is NVIDIA's Parakeet model, running on the Mac's own GPU. Not
 3. Review: click a **timecode** to play from there, **⌘-click a word** to jump to it, **Esc** plays/pauses, **⌥←/→** skips 3s.
    Words with a **wavy underline** are ones the model was unsure of. Type straight into the text to fix it, and add
    **speaker names** beside each paragraph. Edits save automatically.
-4. Use it: **Open in Word** · **Copy text** (with timecodes, ready for Claude/ChatGPT/email) · **Subtitles .srt**
+4. Use it: **Open in Word** · **PDF** · **Copy text** (with timecodes, ready for Claude/ChatGPT/email) · **Subtitles .srt**
    (Premiere Pro, DaVinci Resolve, Final Cut, YouTube).
 
-Each transcript gets its own folder in **Documents → Transcripts** with the `.docx`, `.srt` and `.txt`, kept up to date as you edit.
+Each transcript gets its own folder in **Documents → Transcripts** with the `.docx`, `.pdf`, `.srt` and `.txt`, kept up to date as you edit.
 Click **Quit** at the bottom left when you're done. Opening the app while it's already running just brings the page back.
 
 ## Good to know
