@@ -163,7 +163,23 @@ def tokens_to_words(tokens) -> list[list]:
 
 
 def fake_transcribe(path: Path, progress_cb) -> list[dict]:
-    """Stand-in engine for testing the app without the model."""
+    """Stand-in engine for testing the app without the model.
+
+    It decodes the audio exactly as Parakeet does (parakeet-mlx's own load_audio) and
+    returns nothing if that audio is silent, so tests see what the real model would hear.
+    TRANSCRIBER_FAKE_CRASH=<text> kills the process part-way through any file whose path
+    contains <text> (for testing crash recovery)."""
+    crash = os.environ.get("TRANSCRIBER_FAKE_CRASH")
+    try:
+        import numpy as np
+        from parakeet_mlx.audio import load_audio
+        audio = np.array(load_audio(Path(path), 16000))
+        silent = audio.size == 0 or float(np.abs(audio).max()) < 1e-3
+    except ImportError:
+        silent = False
+    if silent:
+        progress_cb(1.0)
+        return []
     lines = [
         "So tell me a little bit about how the project started.",
         "Well, it began back in twenty nineteen when we were filming down on the coast.",
@@ -186,6 +202,9 @@ def fake_transcribe(path: Path, progress_cb) -> list[dict]:
         t += 2.6 if i % 3 == 2 else 0.5
         i += 1
         progress_cb(min(t / dur, 1.0))
+        if crash and crash in str(path) and t > dur / 2:
+            print("TEST: simulated crash", flush=True)
+            os._exit(1)
         time.sleep(0.05)
     return sentences
 
@@ -853,6 +872,12 @@ def make_handler(store: Store):
                                 subprocess.Popen(["open", t["_dir"]])
                         return self.send_json({"ok": True, "path": str(target or t["_dir"])})
                     return
+                if FAKE and parts == ["api", "test", "add-path"]:
+                    # Test mode only: what the macOS file picker does, without osascript.
+                    path = Path(self.read_json().get("path", ""))
+                    if not path.is_file():
+                        return self.send_json({"error": "no such file"}, 400)
+                    return self.send_json({"id": store.add(path, path.name, uploaded=False)["id"]})
                 if parts == ["api", "quit"]:
                     self.send_json({"ok": True})
                     threading.Thread(target=lambda: (time.sleep(0.3), shutdown_now()), daemon=True).start()
