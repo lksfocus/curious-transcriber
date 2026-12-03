@@ -48,6 +48,32 @@ if [ -z "${TRANSCRIBER_PORT:-}" ] && [ -n "$SEEN" ] && [ "$(current_port)" = "$S
   rm -f "$PORT_FILE"
 fi
 
+# Only one launcher may start the server. mkdir is atomic, so it works as a lock.
+LOCK="$SUPPORT/launching.lock"
+take_lock() {
+  if mkdir "$LOCK" 2>/dev/null; then echo $$ >"$LOCK/pid"; return 0; fi
+  local holder; holder="$(cat "$LOCK/pid" 2>/dev/null | tr -cd '0-9')"
+  # Still held if the launcher that took it is alive, or it was taken moments ago and its
+  # pid isn't written yet. Ignore a lock older than 15 minutes (pids get reused).
+  if [ -z "$(find "$LOCK" -maxdepth 0 -mmin +15 2>/dev/null)" ]; then
+    if [ -n "$holder" ] && kill -0 "$holder" 2>/dev/null; then return 1; fi
+    if [ -z "$holder" ]; then return 1; fi
+  fi
+  rm -rf "$LOCK"
+  mkdir "$LOCK" 2>/dev/null || return 1
+  echo $$ >"$LOCK/pid"
+}
+if ! take_lock; then
+  say_note "Curious Transcriber is still getting ready. It will open by itself, there's no need to open it again."
+  exit 0
+fi
+trap 'rm -rf "$LOCK"' EXIT
+# Another launcher may have finished starting the server while we waited for the lock.
+SEEN="$(current_port)"
+if [ -n "$SEEN" ] && ping_port "$SEEN"; then
+  open_page "$SEEN"; exit 0
+fi
+
 if [ "$(uname -m)" != "arm64" ]; then
   fail "Curious Transcriber needs an Apple Silicon Mac (M1 or newer)."
 fi
