@@ -890,15 +890,20 @@ def make_handler(store: Store):
             return t
 
         def local_only(self) -> bool:
-            # Blocks other web pages from driving this app (DNS rebinding / cross-site requests).
-            host = (self.headers.get("Host") or "").split(":")[0]
+            # Blocks other web pages from driving this app: DNS rebinding (Host must be ours) and
+            # cross-site requests, including pages on other localhost ports (Origin must be this
+            # exact host and port). Requests with no Origin (curl, the launcher) are allowed.
+            host_header = (self.headers.get("Host") or "").strip().lower()
+            host = host_header.rsplit(":", 1)[0] if ":" in host_header else host_header
             if host not in ("127.0.0.1", "localhost"):
                 self.send_json({"error": "forbidden"}, 403)
                 return False
             origin = self.headers.get("Origin")
-            if self.command == "POST" and origin and urlparse(origin).hostname not in ("127.0.0.1", "localhost"):
-                self.send_json({"error": "forbidden"}, 403)
-                return False
+            if self.command == "POST" and origin is not None:
+                o = urlparse(origin.strip().lower())
+                if o.scheme != "http" or o.netloc != host_header:
+                    self.send_json({"error": "forbidden"}, 403)
+                    return False
             return True
 
         # routes
