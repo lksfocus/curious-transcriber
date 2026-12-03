@@ -85,6 +85,9 @@
   .txt span.now { background: rgba(242,181,68,.28); border-radius: 3px; }
   .working { padding: 60px 28px; color: var(--muted); }
   .working .bar { max-width: 420px; height: 5px; }
+  .offline { display: none; position: fixed; top: 0; left: 0; right: 0; z-index: 50; background: #5c1d17; color: #ffd9d3; border-bottom: 1px solid #8a2d24; padding: 9px 16px; font-size: 13.5px; text-align: center; }
+  .offline.on { display: block; }
+  .saved.bad { color: var(--bad); }
   .toast { position: fixed; bottom: 18px; left: 50%; transform: translateX(-50%); background: #2d2d33; border: 1px solid #44444a; padding: 8px 14px; border-radius: 8px; font-size: 13px; opacity: 0; transition: .2s; pointer-events: none; }
   .toast.on { opacity: 1; }
   .banner { margin: 0 14px 10px; font-size: 12px; color: var(--accent); }
@@ -108,6 +111,7 @@
     <div class="empty"><h2>Nothing open yet</h2><p>Drop a file on the left. Transcripts appear here for review, and a Word document, PDF, subtitles (.srt) and plain text are saved automatically.</p></div>
   </main>
 </div>
+<div class="offline" id="offline"></div>
 <div class="toast" id="toast"></div>
 <input type="file" id="fileInput" multiple hidden accept="audio/*,video/*,.mxf,.mts,.m2ts,.mkv">
 
@@ -129,8 +133,11 @@ const statusText = it => ({
 // ---------- list / polling
 async function refresh() {
   try {
-    state = await fetch('/api/state').then(r => r.json());
-  } catch { if (!stopped) setTimeout(refresh, 2000); return; }
+    const r = await fetch('/api/state');
+    if (!r.ok) throw new Error(r.status);
+    state = await r.json();
+  } catch { setOffline(true); if (!stopped) setTimeout(refresh, 2000); return; }
+  if (offline) { setOffline(false); flush(); }
   canPick = state.canPick;
   $('#outLink').textContent = state.output.replace(/^\/Users\/[^/]+/, '~');
   $('#engine').textContent = state.engine !== 'Ready' ? state.engine : (state.fake ? 'TEST MODE: not using the real model' : '');
@@ -160,7 +167,7 @@ function renderList() {
 // ---------- adding files
 $('#outLink').onclick = () => post('/api/open-output');
 $('#quit').onclick = async () => {
-  if (Object.keys(pending).length) { clearTimeout(saveTimer); await flush(); }
+  if (hasPending()) await flush();
   const busy = state.items.some(i => !['done','error'].includes(i.status));
   if (busy && !confirm('Files are still being transcribed. Quit anyway? They will carry on next time you open the app.')) return;
   stopped = true;
@@ -199,8 +206,15 @@ function upload(file) {
 
 // ---------- review pane
 async function openItem(id, quiet) {
+  if (current && current.id !== id && hasPending()) flush();   // edits are kept per transcript, so order doesn't matter
   if (!quiet || selected !== id) { selected = id; renderList(); }
-  const it = await fetch('/api/item/' + id).then(r => r.json());
+  let it;
+  try {
+    const r = await fetch('/api/item/' + id);
+    if (!r.ok) throw new Error(r.status);
+    it = await r.json();
+  } catch { setOffline(true); return; }
+  applyPending(it);
   if (quiet && current && current.id === id && current.status === 'done' && it.status === 'done') return;
   current = it;
   const main = $('#main');
@@ -242,6 +256,7 @@ async function openItem(id, quiet) {
     </div>`;
   renderParas();
   wireReview();
+  showSaved();
 }
 
 function wordsHtml(p) {
@@ -266,33 +281,97 @@ function updateSpeakers() {
   $('#speakers').innerHTML = names.map(n => `<option value="${esc(n)}">`).join('');
 }
 
-let pending = {}, saveTimer;
-function queueSave(i, patch) {
-  pending[i] = Object.assign(pending[i] || { index: i }, patch);
-  $('#saved').textContent = 'Saving…';
+// ---------- saving
+// pending[itemId] = { paras: { index: {index, text?, speaker?} }, name?: string }
+// Edits stay here (and in localStorage) until the server confirms them, so nothing is lost
+// if the app stops, the tab is closed, or the user switches transcript mid-save.
+const STORE_KEY = 'curious-transcriber-pending';
+let pending = {}, saveTimer, saving = null, offline = false, retryTimer;
+try { pending = JSON.parse(localStorage.getItem(STORE_KEY) || '{}') || {}; } catch { pending = {}; }
+const persist = () => { try { localStorage.setItem(STORE_KEY, JSON.stringify(pending)); } catch {} };
+const hasPending = id => id ? !!pending[id] : Object.keys(pending).length > 0;
+
+function queueSave(id, i, patch) {
+  const e = pending[id] = pending[id] || { paras: {} };
+  e.paras[i] = Object.assign(e.paras[i] || { index: i }, patch);
+  persist(); showSaved();
   clearTimeout(saveTimer);
   saveTimer = setTimeout(flush, 700);
 }
-async function flush(extra) {
-  const paragraphs = Object.values(pending); pending = {};
-  const body = Object.assign({ paragraphs }, extra || {});
-  const id = current.id;
-  const r = await post(`/api/item/${id}/save`, body);
-  if (current && current.id === id) $('#saved').textContent = r.ok ? 'Saved' : 'Not saved!';
-  if (body.name) refresh();
+function queueName(id, name) {
+  const e = pending[id] = pending[id] || { paras: {} };
+  e.name = name; persist(); flush();
+}
+// Put unsaved edits back on top of what the server sent, so the page shows the latest text.
+function applyPending(it) {
+  const e = pending[it.id]; if (!e || !it.paragraphs) return;
+  for (const p of Object.values(e.paras)) {
+    const q = it.paragraphs[p.index]; if (!q) continue;
+    if ('text' in p) { q.text = p.text; q.edited = true; }
+    if ('speaker' in p) q.speaker = p.speaker;
+  }
+  if (e.name) it.name = e.name;
+}
+function mergeBack(id, sent) {   // a failed save: put it back underneath anything typed since
+  const now = pending[id];
+  if (!now) { pending[id] = sent; return; }
+  for (const [i, p] of Object.entries(sent.paras)) now.paras[i] = Object.assign({}, p, now.paras[i] || {});
+  if (sent.name && !('name' in now)) now.name = sent.name;
+}
+
+async function flush(opts = {}) {
+  clearTimeout(saveTimer);
+  if (saving) { await saving; if (!hasPending()) return; }
+  saving = (async () => {
+    let failed = false, renamed = false;
+    for (const id of Object.keys(pending)) {
+      const sent = pending[id]; delete pending[id];
+      const body = { paragraphs: Object.values(sent.paras) };
+      if (sent.name) { body.name = sent.name; renamed = true; }
+      try {
+        const r = await fetch(`/api/item/${id}/save`, { method: 'POST', headers: { 'Content-Type': 'application/json' },
+                                                        body: JSON.stringify(body), keepalive: !!opts.keepalive });
+        if (r.status === 404) continue;   // transcript no longer exists; nothing to save into
+        if (!r.ok) throw new Error(r.status);
+      } catch { mergeBack(id, sent); failed = true; }
+    }
+    persist();
+    if (failed) { setOffline(true); clearTimeout(retryTimer); retryTimer = setTimeout(flush, 3000); }
+    else if (offline) setOffline(false);
+    showSaved();
+    if (renamed && !failed) refresh();
+  })();
+  try { await saving; } finally { saving = null; }
+}
+
+function showSaved() {
+  const el = $('#saved'); if (!el || !current) return;
+  const mine = hasPending(current.id);
+  el.textContent = mine ? (offline ? 'Not saved' : 'Saving…') : 'Saved';
+  el.classList.toggle('bad', mine && offline);
+}
+function setOffline(on) {
+  offline = on;
+  const b = $('#offline');
+  if (stopped) { b.classList.remove('on'); return; }
+  b.textContent = hasPending()
+    ? 'Not saved: Curious Transcriber has stopped. Open the app again and your edits will save.'
+    : 'Curious Transcriber has stopped. Open the app again to carry on.';
+  b.classList.toggle('on', on);
+  showSaved();
 }
 
 function wireReview() {
   const media = $('#media'), body = $('#body');
-  $('#name').onchange = e => flush({ name: e.target.value });
+  $('#name').onchange = e => { if (e.target.value.trim()) queueName(current.id, e.target.value.trim()); };
   document.querySelectorAll('[data-dl]').forEach(b => b.onclick = () => { location.href = `/export/${current.id}/${b.dataset.dl}`; });
   document.querySelectorAll('[data-open]').forEach(b => b.onclick = async () => {
-    if (Object.keys(pending).length) { clearTimeout(saveTimer); await flush(); }
+    if (hasPending()) await flush();
     if (!canPick && b.dataset.open) { location.href = `/export/${current.id}/${b.dataset.open}`; return; }
     post(`/api/item/${current.id}/reveal`, { fmt: b.dataset.open });
   });
   $('#copy').onclick = async () => {
-    if (Object.keys(pending).length) { clearTimeout(saveTimer); await flush(); }
+    if (hasPending()) await flush();
     const url = `/export/${current.id}/copy`;
     try {
       // Safari only allows clipboard writes started straight from the click, so hand it a promise.
@@ -315,10 +394,10 @@ function wireReview() {
     const i = +row.dataset.i;
     if (e.target.classList.contains('txt')) {
       current.paragraphs[i].text = e.target.innerText; current.paragraphs[i].edited = true;
-      queueSave(i, { text: e.target.innerText });
+      queueSave(current.id, i, { text: e.target.innerText });
     } else if (e.target.classList.contains('spk')) {
       current.paragraphs[i].speaker = e.target.value;
-      queueSave(i, { speaker: e.target.value });
+      queueSave(current.id, i, { speaker: e.target.value });
     }
   });
   paras.addEventListener('change', e => { if (e.target.classList.contains('spk')) updateSpeakers(); });
@@ -363,9 +442,10 @@ document.addEventListener('keydown', e => {
   if (e.key === 'Escape') { e.preventDefault(); media.paused ? media.play() : media.pause(); }
   if (e.altKey && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) { e.preventDefault(); media.currentTime += e.key === 'ArrowLeft' ? -3 : 3; }
 });
-window.addEventListener('beforeunload', () => { if (Object.keys(pending).length) { clearTimeout(saveTimer); flush(); } });
+window.addEventListener('beforeunload', () => { if (hasPending()) flush({ keepalive: true }); });
 
 refresh();
+if (hasPending()) flush();   // edits left over from last time (app had stopped, or the tab was closed)
 </script>
 </body>
 </html>
