@@ -3,8 +3,7 @@
 RES="$(cd "$(dirname "$0")/../Resources" && pwd)"
 SUPPORT="$HOME/Library/Application Support/Curious Transcriber"
 LOG="$HOME/Library/Logs/Curious Transcriber.log"
-PORT="${TRANSCRIBER_PORT:-8765}"
-URL="http://127.0.0.1:$PORT/"
+PORT_FILE="$SUPPORT/port"   # written by the server once it's listening (it picks a free port)
 mkdir -p "$SUPPORT" "$HOME/Library/Logs"
 export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 
@@ -15,18 +14,38 @@ fail() {
   exit 1
 }
 
+# The port the server is on: TRANSCRIBER_PORT if the user set one, else what the server wrote.
+current_port() {
+  local p="${TRANSCRIBER_PORT:-}"
+  [ -z "$p" ] && [ -f "$PORT_FILE" ] && p="$(head -n 1 "$PORT_FILE" 2>/dev/null | tr -cd '0-9')"
+  [ -n "$p" ] && echo "$p"
+}
+ping_port() { curl -fs -m 2 "http://127.0.0.1:$1/api/ping" 2>/dev/null | grep -q curious-transcriber; }
+# Prints the port if a Curious Transcriber server answers on it.
+running_port() {
+  local p; p="$(current_port)" || return 1
+  ping_port "$p" && echo "$p"
+}
+
 open_page() {
+  local url="http://127.0.0.1:$1/"
   for b in "Google Chrome" "Microsoft Edge" "Brave Browser" "Chromium" "Vivaldi"; do
     if [ -d "/Applications/$b.app" ] || [ -d "$HOME/Applications/$b.app" ]; then
-      open -na "$b" --args --app="$URL" --window-size=1440,900; return
+      open -na "$b" --args --app="$url" --window-size=1440,900; return
     fi
   done
-  open "$URL"
+  open "$url"
 }
 
 # Already running? Just bring the page up.
-if curl -fs -m 2 "${URL}api/ping" 2>/dev/null | grep -q curious-transcriber; then
-  open_page; exit 0
+SEEN="$(current_port)"
+if [ -n "$SEEN" ] && ping_port "$SEEN"; then
+  open_page "$SEEN"; exit 0
+fi
+# A port file nobody answers on is left over from a crash. Remove it, but only if it still
+# names the port that just failed (a server starting right now may have rewritten it).
+if [ -z "${TRANSCRIBER_PORT:-}" ] && [ -n "$SEEN" ] && [ "$(current_port)" = "$SEEN" ]; then
+  rm -f "$PORT_FILE"
 fi
 
 if [ "$(uname -m)" != "arm64" ]; then
@@ -56,7 +75,7 @@ if [ ! -f "$SUPPORT/ready" ]; then
 fi
 
 cd "$RES" || fail "The app's files are missing. Try downloading it again."
-TRANSCRIBER_PORT="$PORT" nohup uv run --quiet --python 3.12 app.py >>"$LOG" 2>&1 &
+nohup uv run --quiet --python 3.12 app.py >>"$LOG" 2>&1 &
 SERVER=$!
 
 # Wait for the server (first run installs Python + libraries, which can take a few minutes).
@@ -64,7 +83,7 @@ for _ in $(seq 1 600); do
   if ! kill -0 "$SERVER" 2>/dev/null; then
     fail "Curious Transcriber stopped unexpectedly. Choose Show log to see why."
   fi
-  if curl -fs -m 1 "${URL}api/ping" >/dev/null 2>&1; then exit 0; fi   # app.py opens the browser itself
+  if running_port >/dev/null; then exit 0; fi   # app.py opens the browser itself
   sleep 1
 done
 fail "Curious Transcriber is taking too long to start. Choose Show log to see what's happening."

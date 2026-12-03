@@ -17,6 +17,7 @@ Start it with Curious Transcriber.app, or:  uv run app.py
 
 from __future__ import annotations
 
+import atexit
 import json
 import mimetypes
 import os
@@ -25,7 +26,7 @@ import queue
 import random
 import re
 import shutil
-import socket
+import signal
 import string
 import subprocess
 import sys
@@ -44,6 +45,7 @@ OUT_ROOT = Path(os.environ.get("TRANSCRIBER_OUTPUT", Path.home() / "Documents" /
 MODEL_ID = os.environ.get("TRANSCRIBER_MODEL", "mlx-community/parakeet-tdt-0.6b-v3")
 SUPPORT_DIR = Path(os.environ.get("TRANSCRIBER_SUPPORT",
                    Path.home() / "Library" / "Application Support" / "Curious Transcriber"))
+PORT_FILE = SUPPORT_DIR / "port"   # the launcher reads this to find the running server
 FAKE = os.environ.get("TRANSCRIBER_FAKE") == "1"  # test mode without the model
 IS_MAC = sys.platform == "darwin"
 
@@ -808,7 +810,7 @@ def make_handler(store: Store):
                     return
                 if parts == ["api", "quit"]:
                     self.send_json({"ok": True})
-                    threading.Thread(target=lambda: (time.sleep(0.3), os._exit(0)), daemon=True).start()
+                    threading.Thread(target=lambda: (time.sleep(0.3), shutdown_now()), daemon=True).start()
                     return
                 if parts == ["api", "open-output"]:
                     if IS_MAC:
@@ -884,19 +886,45 @@ def open_window(url: str) -> None:
     webbrowser.open(url)
 
 
-def free_port(preferred: int = 8765) -> int:
-    for port in [preferred] + list(range(preferred + 1, preferred + 50)):
-        with socket.socket() as s:
-            try:
-                s.bind(("127.0.0.1", port))
-                return port
-            except OSError:
-                continue
-    return 0
+def bind_server(handler) -> ThreadingHTTPServer:
+    """Use TRANSCRIBER_PORT if set; otherwise the first free port from 8765 up."""
+    fixed = os.environ.get("TRANSCRIBER_PORT")
+    ports = [int(fixed)] if fixed else list(range(8765, 8815))
+    last = None
+    for port in ports:
+        try:
+            return ThreadingHTTPServer(("127.0.0.1", port), handler)
+        except OSError as e:
+            last = e
+    raise SystemExit(f"Couldn't find a free port to run on ({last}).")
+
+
+def write_port_file(port: int) -> None:
+    tmp = PORT_FILE.with_suffix(".tmp")
+    tmp.write_text(f"{port}\n", encoding="utf-8")
+    tmp.replace(PORT_FILE)
+
+
+def remove_port_file(port: int) -> None:
+    """Remove the port file, but only if it's still ours (a newer server may have replaced it)."""
+    try:
+        if PORT_FILE.read_text(encoding="utf-8").strip() == str(port):
+            PORT_FILE.unlink()
+    except OSError:
+        pass
+
+
+def shutdown_now() -> None:
+    """Exit straight away (from any thread), tidying up the port file first."""
+    remove_port_file(SERVER_PORT)
+    os._exit(0)
+
+
+SERVER_PORT = 0
 
 
 def main():
-    global FFMPEG
+    global FFMPEG, SERVER_PORT
     if IS_MAC and platform.machine() != "arm64" and not FAKE:
         print("This app needs an Apple Silicon Mac (M1 or newer).")
         sys.exit(1)
@@ -905,9 +933,12 @@ def main():
     store = Store(OUT_ROOT)
     engine = Engine()
     threading.Thread(target=worker, args=(store, engine), daemon=True).start()
-    port = int(os.environ.get("TRANSCRIBER_PORT") or free_port())
     print(f"Starting at {datetime.now():%Y-%m-%d %H:%M}", flush=True)
-    server = ThreadingHTTPServer(("127.0.0.1", port), make_handler(store))
+    server = bind_server(make_handler(store))
+    port = SERVER_PORT = server.server_address[1]
+    write_port_file(port)
+    atexit.register(remove_port_file, port)
+    signal.signal(signal.SIGTERM, lambda *a: shutdown_now())
     url = f"http://127.0.0.1:{port}/"
     print(f"\n  Curious Transcriber is running at {url}")
     print(f"  Transcripts are saved in {OUT_ROOT}\n")
