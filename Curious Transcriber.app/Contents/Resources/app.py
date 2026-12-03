@@ -962,18 +962,25 @@ def make_handler(store: Store):
                 ctype = "video/quicktime"
             start, end = 0, size - 1
             rng = self.headers.get("Range")
-            if rng:
-                m = re.match(r"bytes=(\d*)-(\d*)", rng)
-                if m:
-                    if m.group(1):
-                        start = int(m.group(1))
-                        if m.group(2):
-                            end = min(int(m.group(2)), size - 1)
-                    elif m.group(2):
-                        start = max(size - int(m.group(2)), 0)
+            m = re.fullmatch(r"\s*bytes=(\d*)-(\d*)\s*", rng) if rng else None
+            if m and (m.group(1) or m.group(2)):
+                if m.group(1):
+                    start = int(m.group(1))
+                    if m.group(2):
+                        end = min(int(m.group(2)), size - 1)
+                else:  # suffix range: the last N bytes
+                    start = max(size - int(m.group(2)), 0)
+                    if int(m.group(2)) == 0:
+                        start = size
+                if start >= size or start > end:
+                    self.send_response(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
+                    self.send_header("Content-Range", f"bytes */{size}")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
                 self.send_response(HTTPStatus.PARTIAL_CONTENT)
                 self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
-            else:
+            else:  # no Range, or one we don't understand: send the whole file
                 self.send_response(200)
             length = end - start + 1
             self.send_header("Content-Type", ctype)
