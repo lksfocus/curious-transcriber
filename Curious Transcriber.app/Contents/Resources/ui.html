@@ -128,10 +128,12 @@ const esc = s => String(s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':
 const toast = (msg, ms = 1800) => { const t = $('#toast'); t.textContent = msg; t.classList.add('on'); clearTimeout(toast.t); toast.t = setTimeout(() => t.classList.remove('on'), ms); };
 const post = (url, body) => fetch(url, { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(body || {}) }).then(r => r.json());
 
+// Returns plain text; callers escape it. Unknown statuses are shown generically.
 const statusText = it => ({
   queued: 'Waiting…', preparing: 'Preparing…', loading: 'Loading model…',
-  transcribing: `Transcribing ${Math.round(it.progress)}%`, done: tc(it.duration), error: 'Failed'
-}[it.status] || it.status);
+  transcribing: `Transcribing ${Math.round(+it.progress || 0)}%`, done: tc(+it.duration || 0), error: 'Failed'
+}[it.status] || 'Working…');
+const pct = v => Math.max(0, Math.min(100, +v || 0));
 
 // ---------- list / polling
 async function refresh() {
@@ -157,12 +159,12 @@ async function refresh() {
 function renderList() {
   const ups = Object.entries(uploads).map(([k, u]) => `
     <div class="item"><div class="n">${esc(u.name)}</div>
-    <div class="s"><span>Copying in ${u.pct}%</span></div><div class="bar"><i style="width:${u.pct}%"></i></div></div>`).join('');
+    <div class="s"><span>Copying in ${pct(u.pct)}%</span></div><div class="bar"><i style="width:${pct(u.pct)}%"></i></div></div>`).join('');
   $('#list').innerHTML = ups + state.items.map(it => `
-    <div class="item ${it.id === selected ? 'sel' : ''}" data-id="${it.id}">
+    <div class="item ${it.id === selected ? 'sel' : ''}" data-id="${esc(it.id)}">
       <div class="n">${esc(it.name)}</div>
-      <div class="s"><span class="${it.status === 'error' ? 'err' : ''}">${statusText(it)}</span><span>${new Date(it.created).toLocaleDateString(undefined,{day:'numeric',month:'short'})}</span></div>
-      ${it.status !== 'done' && it.status !== 'error' ? `<div class="bar"><i style="width:${it.progress}%"></i></div>` : ''}
+      <div class="s"><span class="${it.status === 'error' ? 'err' : ''}">${esc(statusText(it))}</span><span>${new Date(it.created).toLocaleDateString(undefined,{day:'numeric',month:'short'})}</span></div>
+      ${it.status !== 'done' && it.status !== 'error' ? `<div class="bar"><i style="width:${pct(it.progress)}%"></i></div>` : ''}
     </div>`).join('');
   document.querySelectorAll('.item[data-id]').forEach(el => el.onclick = () => openItem(el.dataset.id));
 }
@@ -221,7 +223,7 @@ async function openItem(id, quiet) {
   if (!quiet || selected !== id) { selected = id; renderList(); }
   let it;
   try {
-    const r = await fetch('/api/item/' + id);
+    const r = await fetch('/api/item/' + encodeURIComponent(id));
     if (!r.ok) throw new Error(r.status);
     it = await r.json();
   } catch { setOffline(true); return; }
@@ -232,8 +234,8 @@ async function openItem(id, quiet) {
   if (it.status !== 'done') {
     main.innerHTML = it.status === 'error'
       ? `<div class="working"><h2 style="color:var(--text)">${esc(it.name)}</h2><p style="color:var(--bad)">${esc(it.error)}</p><button class="btn" id="retry">Try again</button></div>`
-      : `<div class="working"><h2 style="color:var(--text)">${esc(it.name)}</h2><p>${statusText(it)}</p><div class="bar"><i style="width:${it.progress}%"></i></div></div>`;
-    const r = $('#retry'); if (r) r.onclick = async () => { const x = await post(`/api/item/${id}/retry`); if (x.error) toast(x.error); refresh(); };
+      : `<div class="working"><h2 style="color:var(--text)">${esc(it.name)}</h2><p>${esc(statusText(it))}</p><div class="bar"><i style="width:${pct(it.progress)}%"></i></div></div>`;
+    const r = $('#retry'); if (r) r.onclick = async () => { const x = await post(`/api/item/${encodeURIComponent(id)}/retry`); if (x.error) toast(x.error); refresh(); };
     return;
   }
   const speed = it.elapsed ? ` · transcribed in ${it.elapsed < 60 ? Math.round(it.elapsed) + 's' : tc(it.elapsed)}` : '';
@@ -255,7 +257,7 @@ async function openItem(id, quiet) {
     </div>
     <div class="body" id="body">
       <div class="player">
-        ${it.media_kind === 'video' ? `<video id="media" src="/media/${id}" controls preload="metadata"></video>` : `<audio id="media" src="/media/${id}" controls preload="metadata"></audio>`}
+        ${it.media_kind === 'video' ? `<video id="media" src="/media/${encodeURIComponent(id)}" controls preload="metadata"></video>` : `<audio id="media" src="/media/${encodeURIComponent(id)}" controls preload="metadata"></audio>`}
         <div class="media-msg" id="mediaMsg"></div>
         <div class="hints">
           <span><kbd>Esc</kbd> play / pause</span><span><kbd>⌘</kbd>+click a word to jump to it</span>

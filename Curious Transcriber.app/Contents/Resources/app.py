@@ -601,6 +601,12 @@ class Store:
         for f in sorted(root.glob("*/transcript.json")):
             try:
                 t = json.loads(f.read_text())
+                # transcript.json is a file on disk anyone could edit: don't trust it blindly.
+                if not isinstance(t, dict) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", str(t.get("id", ""))):
+                    print(f"Skipping {f}: it doesn't look like a Curious Transcriber transcript.")
+                    continue
+                if not isinstance(t.get("paragraphs"), list):
+                    t["paragraphs"] = []
                 t["_dir"] = str(f.parent)
                 if t["status"] not in ("done", "error"):
                     # Interrupted (quit, crash, power cut). Re-queue it once; if it was already
@@ -710,6 +716,15 @@ class Store:
 
 # --------------------------------------------------------------------------- worker
 
+def is_incoming_copy(path: Path) -> bool:
+    """True if path is a file in our own uploads folder (current or pre-1.2 location)."""
+    try:
+        parent = path.resolve().parent
+    except OSError:
+        return False
+    return any(parent == d.resolve() for d in (INCOMING_DIR, LEGACY_INCOMING_DIR))
+
+
 class KeepAwake:
     """Stops the Mac idle-sleeping while there is work to do (caffeinate -i), and only then.
     -w ties caffeinate to this process, so it can't outlive us if we crash."""
@@ -799,7 +814,9 @@ def worker(store: Store, engine: Engine) -> None:
             t["elapsed"] = round(time.time() - started, 1)
             t["status"], t["progress"] = "done", 100
             store.save(t)
-            if t["uploaded"]:  # the copy we received from the browser isn't needed any more
+            if t["uploaded"] and is_incoming_copy(src):
+                # the copy we received from the browser isn't needed any more. Only ever delete
+                # files in our own uploads folder, whatever transcript.json says.
                 try:
                     src.unlink()
                 except OSError:
