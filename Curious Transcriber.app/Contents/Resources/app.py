@@ -610,8 +610,11 @@ def make_handler(store: Store):
             self.wfile.write(body)
 
         def read_json(self):
-            n = int(self.headers.get("Content-Length") or 0)
-            return json.loads(self.rfile.read(n) or b"{}")
+            try:
+                data = json.loads(getattr(self, "_body", b"") or b"{}")
+            except ValueError:
+                return {}
+            return data if isinstance(data, dict) else {}
 
         def item(self, tid):
             t = store.items.get(tid)
@@ -726,10 +729,24 @@ def make_handler(store: Store):
                 pass
 
         def do_POST(self):
-            if not self.local_only():
-                return
             u = urlparse(self.path)
             parts = [unquote(p) for p in u.path.strip("/").split("/") if p]
+            if parts != ["api", "upload"]:
+                # Always consume the body, whatever the route does with it. Unread bytes would
+                # otherwise be glued onto the next request on this keep-alive connection.
+                try:
+                    n = int(self.headers.get("Content-Length") or 0)
+                except ValueError:
+                    n = 0
+                if n > 20 * 1024 * 1024:
+                    self.close_connection = True
+                    return self.send_json({"error": "Request too large"}, 413)
+                self._body = self.rfile.read(n) if n > 0 else b""
+            elif not self.local_only():
+                self.close_connection = True   # don't leave an unread upload body on the connection
+                return
+            if parts != ["api", "upload"] and not self.local_only():
+                return
             try:
                 if parts == ["api", "upload"]:
                     return self.upload()
