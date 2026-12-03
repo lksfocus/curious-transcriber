@@ -181,7 +181,9 @@ let stopped = false, markSvg = '';
 fetch('/mark.svg').then(r => r.text()).then(t => markSvg = t);
 $('#pick').onclick = async () => {
   if (!canPick) return $('#fileInput').click();
-  const r = await post('/api/pick');
+  let r = {};
+  try { r = await post('/api/pick'); } catch { toast("Couldn't open the file picker: Curious Transcriber may have stopped.", 6000); return; }
+  if (r.error) { toast(r.error, 8000); return; }
   if (r.added && r.added.length) { selected = r.added[0]; current = null; refresh(); }
 };
 $('#fileInput').onchange = e => { [...e.target.files].forEach(upload); e.target.value = ''; };

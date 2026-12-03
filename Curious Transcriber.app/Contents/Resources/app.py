@@ -812,6 +812,14 @@ def pick_files_mac() -> list[str]:
     for line in script:
         args += ["-e", line]
     p = subprocess.run(args, capture_output=True, text=True)
+    if p.returncode != 0:
+        if "(-128)" in p.stderr:          # the user pressed Cancel
+            return []
+        print(f"File picker failed ({p.returncode}): {p.stderr.strip()}")
+        if "(-1743)" in p.stderr or "Not authorized" in p.stderr:
+            raise UserError("macOS blocked the file picker. Allow Curious Transcriber under System Settings → "
+                            "Privacy & Security → Automation, or drag files onto the window instead.")
+        raise UserError("The file picker couldn't open. You can drag files onto the window instead.")
     return [l for l in p.stdout.splitlines() if l.strip()]
 
 
@@ -991,7 +999,11 @@ def make_handler(store: Store):
                     if not IS_MAC:
                         return self.send_json({"error": "Only on macOS"}, 400)
                     added = []
-                    for p in pick_files_mac():
+                    try:
+                        picked = pick_files_mac()
+                    except UserError as e:
+                        return self.send_json({"error": str(e)}, 500)
+                    for p in picked:
                         path = Path(p)
                         if path.is_file():
                             added.append(store.add(path, path.name, uploaded=False)["id"])
