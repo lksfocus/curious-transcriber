@@ -259,7 +259,7 @@ async function openItem(id, quiet) {
         <div class="media-msg" id="mediaMsg"></div>
         <div class="hints">
           <span><kbd>Esc</kbd> play / pause</span><span><kbd>⌘</kbd>+click a word to jump to it</span>
-          <span><kbd>⌥</kbd><kbd>←</kbd>/<kbd>→</kbd> back / forward 3s</span>
+          <span><kbd>⌥</kbd><kbd>←</kbd>/<kbd>→</kbd> back / forward 3s (when not typing)</span>
           <span><u>wavy underline</u> = Parakeet was unsure, worth a listen</span><span>Edits save automatically</span>
         </div>
       </div>
@@ -396,7 +396,10 @@ function wireReview() {
   const itemId = current.id;
   media.addEventListener('error', () => onMediaError(media, itemId));
   $('#name').onchange = e => { if (e.target.value.trim()) queueName(current.id, e.target.value.trim()); };
-  document.querySelectorAll('[data-dl]').forEach(b => b.onclick = () => { location.href = `/export/${current.id}/${b.dataset.dl}`; });
+  document.querySelectorAll('[data-dl]').forEach(b => b.onclick = async () => {
+    if (hasPending()) await flush();   // download what's on screen, including the last few keystrokes
+    location.href = `/export/${current.id}/${b.dataset.dl}`;
+  });
   document.querySelectorAll('[data-open]').forEach(b => b.onclick = async () => {
     if (hasPending()) await flush();
     if (!canPick && b.dataset.open) { location.href = `/export/${current.id}/${b.dataset.open}`; return; }
@@ -407,12 +410,16 @@ function wireReview() {
     if (hasPending()) await flush();
     const url = `/export/${current.id}/copy`;
     try {
-      // Safari only allows clipboard writes started straight from the click, so hand it a promise.
-      await navigator.clipboard.write([new ClipboardItem({ 'text/plain': fetch(url).then(r => r.blob()) })]);
+      try {
+        // Safari only allows clipboard writes started straight from the click, so hand it a promise.
+        await navigator.clipboard.write([new ClipboardItem({ 'text/plain': fetch(url).then(r => r.blob()) })]);
+      } catch {
+        await navigator.clipboard.writeText(await fetch(url).then(r => r.text()));
+      }
+      toast('Transcript copied, with timecodes');
     } catch {
-      await navigator.clipboard.writeText(await fetch(url).then(r => r.text()));
+      toast("Couldn't copy: the browser blocked the clipboard. Use the .txt button instead.", 6000);
     }
-    toast('Transcript copied, with timecodes');
   };
 
   const paras = $('#paras');
@@ -473,7 +480,8 @@ function wireReview() {
 document.addEventListener('keydown', e => {
   const media = $('#media'); if (!media) return;
   if (e.key === 'Escape') { e.preventDefault(); media.paused ? media.play() : media.pause(); }
-  if (e.altKey && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) { e.preventDefault(); media.currentTime += e.key === 'ArrowLeft' ? -3 : 3; }
+  const typing = e.target.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(e.target.tagName);
+  if (e.altKey && !typing && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) { e.preventDefault(); media.currentTime += e.key === 'ArrowLeft' ? -3 : 3; }
 });
 window.addEventListener('beforeunload', () => { if (hasPending()) flush({ keepalive: true }); });
 
