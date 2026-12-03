@@ -49,7 +49,9 @@ OUT_ROOT = Path(os.environ.get("TRANSCRIBER_OUTPUT", Path.home() / "Documents" /
 MODEL_ID = os.environ.get("TRANSCRIBER_MODEL", "mlx-community/parakeet-tdt-0.6b-v3")
 SUPPORT_DIR = Path(os.environ.get("TRANSCRIBER_SUPPORT",
                    Path.home() / "Library" / "Application Support" / "Curious Transcriber"))
-PORT_FILE = SUPPORT_DIR / "port"   # the launcher reads this to find the running server
+PORT_FILE = SUPPORT_DIR / "port"
+INCOMING_DIR = SUPPORT_DIR / "incoming"          # copies of drag-and-dropped files
+LEGACY_INCOMING_DIR = OUT_ROOT / ".incoming"     # where versions before 1.2 kept them   # the launcher reads this to find the running server
 FAKE = os.environ.get("TRANSCRIBER_FAKE") == "1"
 # Stop when no page has polled for this long and nothing is being transcribed, so the model
 # doesn't sit in memory for ever after the window is closed.
@@ -615,6 +617,27 @@ class Store:
                 self.items[t["id"]] = t
             except Exception:
                 traceback.print_exc()
+        self.clean_incoming()
+
+    def clean_incoming(self) -> None:
+        """Delete dropped-file copies that no transcript refers to any more (e.g. its folder was
+        deleted in Finder, or an older version left them behind). Ones a failed transcript still
+        needs for Try again are kept."""
+        wanted = {str(Path(t["source_path"]).resolve()) for t in self.items.values() if t.get("source_path")}
+        for d in (INCOMING_DIR, LEGACY_INCOMING_DIR):
+            if not d.is_dir():
+                continue
+            for f in d.iterdir():
+                if f.is_file() and str(f.resolve()) not in wanted:
+                    try:
+                        f.unlink()
+                        print(f"Removed unused upload {f.name}")
+                    except OSError:
+                        traceback.print_exc()
+        try:
+            LEGACY_INCOMING_DIR.rmdir()   # only succeeds once it's empty
+        except OSError:
+            pass
 
     def folder_for(self, stem: str) -> Path:
         base = safe_name(stem)
@@ -1153,9 +1176,8 @@ def make_handler(store: Store):
             if length <= 0:
                 self.close_connection = True
                 return self.send_json({"error": f"{name} looks empty, so it wasn't added."}, 400)
-            incoming = store.root / ".incoming"
-            incoming.mkdir(exist_ok=True)
-            dest = incoming / f"{new_id()}-{safe_name(name)}"
+            INCOMING_DIR.mkdir(parents=True, exist_ok=True)
+            dest = INCOMING_DIR / f"{new_id()}-{safe_name(name)}"
             received = 0
             store.uploads += 1
             try:
