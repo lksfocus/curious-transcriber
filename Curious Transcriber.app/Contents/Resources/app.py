@@ -1176,6 +1176,11 @@ def make_handler(store: Store):
                     self.send_json({"ok": True})
                     threading.Thread(target=lambda: (time.sleep(0.3), shutdown_now()), daemon=True).start()
                     return
+                if parts == ["api", "open-window"]:
+                    # The launcher asks for this when the app is opened while already running,
+                    # so there is one list of browsers (open_window) rather than two.
+                    open_window(f"http://127.0.0.1:{self.server.server_port}/")
+                    return self.send_json({"ok": True})
                 if parts == ["api", "open-output"]:
                     if IS_MAC:
                         subprocess.Popen(["open", str(store.root)])

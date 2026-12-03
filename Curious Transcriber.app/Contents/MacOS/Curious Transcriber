@@ -48,14 +48,11 @@ running_port() {
   ping_port "$p" && echo "$p"
 }
 
+# Ask the running server to open its window: it knows which browsers to try (open_window in
+# app.py), so the list lives in one place. If it doesn't answer, open the default browser.
 open_page() {
-  local url="http://127.0.0.1:$1/"
-  for b in "Google Chrome" "Microsoft Edge" "Brave Browser" "Chromium" "Vivaldi"; do
-    if [ -d "/Applications/$b.app" ] || [ -d "$HOME/Applications/$b.app" ]; then
-      open -na "$b" --args --app="$url" --window-size=1440,900; return
-    fi
-  done
-  open "$url"
+  curl -fs -m 5 -X POST -H 'Content-Type: application/json' -d '{}' \
+    "http://127.0.0.1:$1/api/open-window" >/dev/null 2>&1 || open "http://127.0.0.1:$1/"
 }
 
 # Already running? Just bring the page up (or replace an idle older version).
