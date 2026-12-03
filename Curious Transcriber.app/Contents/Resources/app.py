@@ -40,13 +40,17 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
+APP_VERSION = "1.2"   # the launcher compares this with the running server's version
 APP_DIR = Path(__file__).resolve().parent
 OUT_ROOT = Path(os.environ.get("TRANSCRIBER_OUTPUT", Path.home() / "Documents" / "Transcripts"))
 MODEL_ID = os.environ.get("TRANSCRIBER_MODEL", "mlx-community/parakeet-tdt-0.6b-v3")
 SUPPORT_DIR = Path(os.environ.get("TRANSCRIBER_SUPPORT",
                    Path.home() / "Library" / "Application Support" / "Curious Transcriber"))
 PORT_FILE = SUPPORT_DIR / "port"   # the launcher reads this to find the running server
-FAKE = os.environ.get("TRANSCRIBER_FAKE") == "1"  # test mode without the model
+FAKE = os.environ.get("TRANSCRIBER_FAKE") == "1"
+# Stop when no page has polled for this long and nothing is being transcribed, so the model
+# doesn't sit in memory for ever after the window is closed.
+IDLE_EXIT_SECONDS = float(os.environ.get("TRANSCRIBER_IDLE_EXIT") or 600)  # test mode without the model
 IS_MAC = sys.platform == "darwin"
 
 # Files a browser can play directly in the review pane (otherwise we make an audio proxy).
@@ -424,6 +428,9 @@ class Store:
         self.lock = threading.RLock()
         self.queue: "queue.Queue[str]" = queue.Queue()
         self.engine_status = "Ready"
+        self.engine_loading = True     # cleared by the worker once the model is loaded (or failed)
+        self.last_poll = time.time()   # last time a page asked for /api/state
+        self.uploads = 0               # uploads in progress
         for f in sorted(root.glob("*/transcript.json")):
             try:
                 t = json.loads(f.read_text())
@@ -497,6 +504,12 @@ class Store:
                 failed.append(fmt)
         return failed
 
+    def busy(self) -> bool:
+        with self.lock:
+            active = any(t["status"] in ("queued", "preparing", "loading", "transcribing")
+                         for t in self.items.values())
+        return active or self.uploads > 0 or not self.queue.empty() or self.engine_loading
+
     def summary(self, t: dict) -> dict:
         return {k: t[k] for k in ("id", "name", "source_name", "status", "progress", "error",
                                   "created", "duration", "media_kind")} | {"folder": t["_dir"]}
@@ -515,6 +528,8 @@ def worker(store: Store, engine: Engine) -> None:
         store.engine_status = f"Could not load the speech model: {e}"[:300]
     else:
         store.engine_status = "Ready"
+    finally:
+        store.engine_loading = False
     while True:
         tid = store.queue.get()
         t = store.items.get(tid)
@@ -646,10 +661,12 @@ def make_handler(store: Store):
             if not parts:
                 return self.send_bytes(ui_path.read_bytes(), "text/html; charset=utf-8")
             if parts == ["api", "ping"]:
-                return self.send_json({"app": "curious-transcriber"})
+                return self.send_json({"app": "curious-transcriber", "version": APP_VERSION,
+                                       "busy": store.busy()})
             if len(parts) == 1 and parts[0] in ("logo.svg", "mark.svg"):
                 return self.send_bytes((APP_DIR / parts[0]).read_bytes(), "image/svg+xml")
             if parts == ["api", "state"]:
+                store.last_poll = time.time()
                 with store.lock:
                     items = sorted(store.items.values(), key=lambda t: t["created"], reverse=True)
                     return self.send_json({
@@ -838,6 +855,7 @@ def make_handler(store: Store):
             incoming.mkdir(exist_ok=True)
             dest = incoming / f"{new_id()}-{safe_name(name)}"
             received = 0
+            store.uploads += 1
             try:
                 with open(dest, "wb") as f:
                     while received < length:
@@ -847,12 +865,14 @@ def make_handler(store: Store):
                         f.write(chunk)
                         received += len(chunk)
             except OSError as e:
+                store.uploads -= 1
                 dest.unlink(missing_ok=True)
                 self.close_connection = True
                 print(f"Upload of {name} failed: {e!r}")
                 msg = (f"There isn't enough disk space to add {name}." if getattr(e, "errno", None) == 28
                        else f"{name} couldn't be added ({e.strerror or e}).")
                 return self.send_json({"error": msg}, 507 if getattr(e, "errno", None) == 28 else 500)
+            store.uploads -= 1
             if received < length:
                 # The connection dropped part-way: don't transcribe half a file as if it were whole.
                 dest.unlink(missing_ok=True)
@@ -914,6 +934,14 @@ def remove_port_file(port: int) -> None:
         pass
 
 
+def idle_watch(store: "Store") -> None:
+    while True:
+        time.sleep(min(20, IDLE_EXIT_SECONDS / 4))
+        if not store.busy() and time.time() - store.last_poll > IDLE_EXIT_SECONDS:
+            print(f"No window open for {IDLE_EXIT_SECONDS / 60:g} minutes and nothing to do; stopping.", flush=True)
+            shutdown_now()
+
+
 def shutdown_now() -> None:
     """Exit straight away (from any thread), tidying up the port file first."""
     remove_port_file(SERVER_PORT)
@@ -933,6 +961,7 @@ def main():
     store = Store(OUT_ROOT)
     engine = Engine()
     threading.Thread(target=worker, args=(store, engine), daemon=True).start()
+    threading.Thread(target=idle_watch, args=(store,), daemon=True).start()
     print(f"Starting at {datetime.now():%Y-%m-%d %H:%M}", flush=True)
     server = bind_server(make_handler(store))
     port = SERVER_PORT = server.server_address[1]

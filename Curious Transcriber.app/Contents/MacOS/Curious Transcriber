@@ -21,6 +21,27 @@ current_port() {
   [ -n "$p" ] && echo "$p"
 }
 ping_port() { curl -fs -m 2 "http://127.0.0.1:$1/api/ping" 2>/dev/null | grep -q curious-transcriber; }
+# This copy's version, read from app.py so there is one place to change it.
+MY_VERSION="$(sed -n 's/^APP_VERSION *= *"\([^"]*\)".*/\1/p' "$RES/app.py" | head -n 1)"
+
+# If a server is already running: bring its page up and exit, unless it's an older (or newer)
+# version and idle, in which case stop it so this version starts. Returns if nothing is running.
+use_running_server() {
+  local p r v
+  p="$(current_port)" || return 0
+  r="$(curl -fs -m 2 "http://127.0.0.1:$p/api/ping" 2>/dev/null)" || return 0
+  echo "$r" | grep -q curious-transcriber || return 0
+  v="$(echo "$r" | sed -n 's/.*"version": *"\([^"]*\)".*/\1/p')"
+  if [ "$v" = "$MY_VERSION" ]; then open_page "$p"; exit 0; fi
+  if echo "$r" | grep -q '"busy": *true'; then
+    say_note "Finishing a transcription first. The new version will start next time you open the app."
+    open_page "$p"; exit 0
+  fi
+  echo "Stopping running version ${v:-unknown} to start $MY_VERSION" >>"$LOG"
+  curl -fs -m 2 -X POST -H 'Content-Type: application/json' -d '{}' "http://127.0.0.1:$p/api/quit" >/dev/null 2>&1
+  for _ in $(seq 1 20); do ping_port "$p" || return 0; sleep 0.5; done
+  fail "An older copy of Curious Transcriber is still running and wouldn't stop. Restart your Mac, then try again."
+}
 # Prints the port if a Curious Transcriber server answers on it.
 running_port() {
   local p; p="$(current_port)" || return 1
@@ -37,11 +58,9 @@ open_page() {
   open "$url"
 }
 
-# Already running? Just bring the page up.
+# Already running? Just bring the page up (or replace an idle older version).
+use_running_server
 SEEN="$(current_port)"
-if [ -n "$SEEN" ] && ping_port "$SEEN"; then
-  open_page "$SEEN"; exit 0
-fi
 # A port file nobody answers on is left over from a crash. Remove it, but only if it still
 # names the port that just failed (a server starting right now may have rewritten it).
 if [ -z "${TRANSCRIBER_PORT:-}" ] && [ -n "$SEEN" ] && [ "$(current_port)" = "$SEEN" ]; then
@@ -69,10 +88,7 @@ if ! take_lock; then
 fi
 trap 'rm -rf "$LOCK"' EXIT
 # Another launcher may have finished starting the server while we waited for the lock.
-SEEN="$(current_port)"
-if [ -n "$SEEN" ] && ping_port "$SEEN"; then
-  open_page "$SEEN"; exit 0
-fi
+use_running_server
 
 if [ "$(uname -m)" != "arm64" ]; then
   fail "Curious Transcriber needs an Apple Silicon Mac (M1 or newer)."
