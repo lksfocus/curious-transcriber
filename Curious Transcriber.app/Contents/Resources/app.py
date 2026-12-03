@@ -349,8 +349,16 @@ def tc(seconds: float, ms: bool = False) -> str:
     return f"{h:02d}:{m:02d}:{s:02d}"
 
 
+def _norm_word(w: str) -> str:
+    return re.sub(r"[^\w']+", "", w.lower())
+
+
 def para_word_timings(p: dict) -> list[tuple[str, float, float]]:
-    """Word timings for a paragraph, adapted to the edited text if the user changed it."""
+    """Word timings for a paragraph, adapted to the edited text if the user changed it.
+
+    The edited words are aligned with the original ones: unchanged words keep their exact
+    timings, and only words inside a changed run are spread over the time that run covers
+    (the replaced words' span, or the gap an insertion sits in)."""
     orig = p.get("words") or []
     text_words = p["text"].split()
     if not text_words:
@@ -359,16 +367,28 @@ def para_word_timings(p: dict) -> list[tuple[str, float, float]]:
         span = max(p["end"] - p["start"], 0.01)
         step = span / len(text_words)
         return [(w, p["start"] + i * step, p["start"] + (i + 1) * step) for i, w in enumerate(text_words)]
-    if [w[0] for w in orig] == text_words or len(orig) == len(text_words):
+    if [w[0] for w in orig] == text_words:
         return [(tw, o[1], o[2]) for tw, o in zip(text_words, orig)]
-    # Edited: map each new word proportionally onto the original timings.
-    n, m = len(text_words), len(orig)
-    out = []
-    for i, w in enumerate(text_words):
-        a = orig[min(int(i * m / n), m - 1)]
-        b = orig[min(int((i + 1) * m / n) - 1, m - 1)] if (i + 1) * m // n > i * m // n else a
-        out.append((w, a[1], max(a[2], b[2])))
-    return out
+
+    from difflib import SequenceMatcher
+    sm = SequenceMatcher(None, [_norm_word(w[0]) for w in orig], [_norm_word(w) for w in text_words],
+                         autojunk=False)
+    out: list[tuple[str, float, float]] = []
+    m = len(orig)
+    for tag, i1, i2, j1, j2 in sm.get_opcodes():
+        if tag == "equal":
+            out += [(text_words[j1 + k], orig[i1 + k][1], orig[i1 + k][2]) for k in range(j2 - j1)]
+        elif tag in ("replace", "insert"):
+            if tag == "replace":          # the time the replaced words took
+                a, b = orig[i1][1], orig[i2 - 1][2]
+            else:                         # the gap between the neighbouring original words
+                a = orig[i1 - 1][2] if i1 > 0 else min(p["start"], orig[0][1])
+                b = orig[i1][1] if i1 < m else max(p["end"], orig[-1][2])
+            n = j2 - j1
+            step = max(b - a, 0.0) / n
+            out += [(text_words[j1 + k], a + k * step, a + (k + 1) * step) for k in range(n)]
+        # "delete": those words are gone, and so is their time
+    return [(w, round(s, 3), round(e, 3)) for w, s, e in out]
 
 
 def build_srt(paras: list[dict], offset: float = 0.0) -> str:
@@ -390,8 +410,17 @@ def build_srt(paras: list[dict], offset: float = 0.0) -> str:
                 cue = []
         if cue:
             cues.append(cue)
+    # Cue times: in order, at least 0.7 s where there's room, never past the next cue's start.
+    times = []
+    for cue in cues:
+        start = cue[0][1]
+        if times and start < times[-1][0]:
+            start = times[-1][0]
+        times.append([start, max(cue[-1][2], start + 0.7)])
+    for k in range(len(times) - 1):
+        times[k][1] = max(times[k][0], min(times[k][1], times[k + 1][0]))
     out = []
-    for i, cue in enumerate(cues, 1):
+    for i, (cue, (c_start, c_end)) in enumerate(zip(cues, times), 1):
         text = " ".join(x[0] for x in cue)
         if len(text) > MAX_LINE:  # split into two balanced lines
             words = text.split()
@@ -401,7 +430,7 @@ def build_srt(paras: list[dict], offset: float = 0.0) -> str:
                 if max(len(a), len(b)) < best_diff:
                     best, best_diff = k, max(len(a), len(b))
             text = " ".join(words[:best]) + "\n" + " ".join(words[best:])
-        start, end = cue[0][1] + offset, max(cue[-1][2], cue[0][1] + 0.7) + offset
+        start, end = c_start + offset, c_end + offset
         out.append(f"{i}\n{tc(start, True)} --> {tc(end, True)}\n{text}\n")
     return "\n".join(out)
 
@@ -1169,7 +1198,51 @@ def shutdown_now() -> None:
 SERVER_PORT = 0
 
 
+def self_check() -> None:
+    """uv run app.py --self-check : checks subtitle timing after edits (no model needed)."""
+    words = [[f"w{i}", round(i * 0.5, 3), round(i * 0.5 + 0.4, 3), 0.9] for i in range(40)]
+    base = {"start": 0.0, "end": 19.9, "speaker": "", "words": words}
+
+    def srt_times(srt):
+        f = lambda x: (lambda h, m, sec: int(h) * 3600 + int(m) * 60 + float(sec.replace(",", ".")))(*x.split(":"))
+        return [tuple(map(f, b.split("\n")[1].split(" --> "))) for b in srt.strip().split("\n\n")]
+
+    def no_overlap(p):
+        t = srt_times(build_srt([p]))
+        assert all(t[k][1] <= t[k + 1][0] + 1e-9 for k in range(len(t) - 1)), f"overlapping cues: {t}"
+        assert all(s <= e for s, e in t), f"cue ends before it starts: {t}"
+
+    # 1. Delete the first half: the remaining words keep their real times.
+    p = dict(base, text=" ".join(f"w{i}" for i in range(20, 40)))
+    got = {w: s for w, s, e in para_word_timings(p)}
+    assert got["w20"] == 10.0 and got["w39"] == 19.5, got
+    no_overlap(p)
+    # 2. Insert a sentence: unchanged words don't move, new words have distinct times in the gap.
+    ins = "and this is a whole new sentence that was typed in".split()
+    p = dict(base, text=" ".join([f"w{i}" for i in range(20)] + ins + [f"w{i}" for i in range(20, 40)]))
+    tim = para_word_timings(p)
+    for w, s, e in tim:
+        if re.fullmatch(r"w\d+", w):
+            assert s == int(w[1:]) * 0.5, (w, s)
+    new = [(s, e) for w, s, e in tim if not re.fullmatch(r"w\d+", w)]
+    assert len(set(new)) == len(new) and all(9.9 <= s <= e <= 10.0 + 1e-9 for s, e in new), new
+    no_overlap(p)
+    # 3. Replace words and fix punctuation/case: matched words keep their times.
+    p = dict(base, text="W0, " + " ".join(f"w{i}" for i in range(1, 5)) + " CHANGED WORDS " +
+             " ".join(f"w{i}" for i in range(7, 40)) + ".")
+    got = para_word_timings(p)
+    assert got[0][1] == 0.0 and got[5][0] == "CHANGED" and got[5][1] == 2.5 and got[-1][1] == 19.5, got[:8]
+    no_overlap(p)
+    # 4. Unchanged text: timings exactly as recognised.
+    p = dict(base, text=" ".join(w[0] for w in words))
+    assert [(s, e) for _, s, e in para_word_timings(p)] == [(w[1], w[2]) for w in words]
+    print("Self-check passed: subtitle timing after edits is correct.")
+
+
 def main():
+    if "--self-check" in sys.argv:
+        self_check()
+        return
     global FFMPEG, SERVER_PORT
     if IS_MAC and platform.machine() != "arm64" and not FAKE:
         print("This app needs an Apple Silicon Mac (M1 or newer).")
